@@ -31,8 +31,31 @@ jobs:
           toolchain: stable
           targets: wasm32-unknown-unknown
 
-      - name: Install wasm-pack
-        uses: jetli/wasm-pack-action@0d096b08b4e5a7de8c28de67e11e945404e9eefa # v0.4.0
+      # wasm-pack and binaryen's wasm-opt, each the release pinned here and
+      # checked against its digest; wasm-pack runs the wasm-opt on PATH. The
+      # wasm-pack action this replaces ran on Node 20 and resolved "latest"
+      # at run time, falling back to wasm-pack 0.9.1 when that failed, whose
+      # bundled wasm-opt cannot read today's wasm32 output ("Only 1 table
+      # definition allowed in MVP").
+      - name: Install wasm-pack and wasm-opt
+        env:
+          WASM_PACK_VERSION: v0.15.1
+          WASM_PACK_SHA256: 410101009739b9d01c7d5affaaad6e9c9a24b4cba6791a4805db8e89b9bf7af2
+          BINARYEN_VERSION: version_134.a
+          BINARYEN_SHA256: 1d36402f83ccef82f7d53ed5cc4a1f55b73b4e9e141e469397cdcdc33d46f6dd
+        run: |
+          cd "$RUNNER_TEMP"
+          wp="wasm-pack-$WASM_PACK_VERSION-x86_64-unknown-linux-musl"
+          curl --proto '=https' --tlsv1.2 -fsSL -o wasm-pack.tar.gz \
+            "https://github.com/wasm-bindgen/wasm-pack/releases/download/$WASM_PACK_VERSION/$wp.tar.gz"
+          echo "$WASM_PACK_SHA256  wasm-pack.tar.gz" | sha256sum -c -
+          tar -xzf wasm-pack.tar.gz
+          curl --proto '=https' --tlsv1.2 -fsSL -o binaryen.tar.gz \
+            "https://github.com/WebAssembly/binaryen/releases/download/$BINARYEN_VERSION/binaryen-$BINARYEN_VERSION-x86_64-linux.tar.gz"
+          echo "$BINARYEN_SHA256  binaryen.tar.gz" | sha256sum -c -
+          tar -xzf binaryen.tar.gz
+          echo "$RUNNER_TEMP/$wp" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/binaryen-$BINARYEN_VERSION/bin" >> "$GITHUB_PATH"
 
       - name: Build WASM package
         run: wasm-pack build --target bundler -- --features wasm
