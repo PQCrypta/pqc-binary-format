@@ -141,7 +141,7 @@ jobs:
           LD_LIBRARY_PATH=target/release "$RUNNER_TEMP/cpp_example"
 
       # The current Go: the binding declares go 1.20, its example go 1.22
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: stable
 
