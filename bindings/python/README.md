@@ -94,8 +94,13 @@ Digital signature parameters.
 #### `CompressionParameters(algorithm: str, level: int, original_size: int)`
 Compression parameters.
 
-#### `PqcMetadata(enc_params, kem_params=None, sig_params=None, compression_params=None)`
-Metadata container for PQC binary format.
+#### `PqcMetadata(enc_params, kem_params=None, sig_params=None, compression_params=None, custom=None)`
+Metadata container for PQC binary format. Each parameter class also takes
+`params=` (a dict of further named byte values), kept in the envelope.
+
+**Methods**:
+- `add_custom(key: str, value: bytes)`: Add a custom field
+- `get_custom(key: str)` → `bytes | None`: A custom field
 
 #### `FormatFlags()`
 Feature flags for the format.
@@ -103,22 +108,27 @@ Feature flags for the format.
 **Methods**:
 - `with_compression()` → `FormatFlags`: Enable compression flag
 - `with_streaming()` → `FormatFlags`: Enable streaming flag
-- `with_additional_auth()` → `FormatFlags`: Enable additional auth flag
+- `with_additional_auth()` → `FormatFlags`: Make the envelope authenticated (a KMAC256 tag under a shared key; written with `to_bytes_authenticated`)
 - `with_experimental()` → `FormatFlags`: Enable experimental features flag
 - `has_compression()` → `bool`: Check if compression is enabled
 - `has_streaming()` → `bool`: Check if streaming is enabled
-- `has_additional_auth()` → `bool`: Check if additional auth is enabled
+- `has_additional_auth()` → `bool`: Check if the envelope is authenticated
 - `has_experimental()` → `bool`: Check if experimental features are enabled
 
 #### `PqcBinaryFormat(algorithm, metadata, data)`
 Main PQC binary format class.
 
 **Static Methods**:
-- `from_bytes(data: bytes)` → `PqcBinaryFormat`: Deserialize from bytes
+- `from_bytes(data: bytes)` → `PqcBinaryFormat`: Deserialize from bytes (refuses an authenticated envelope)
+- `from_bytes_authenticated(data: bytes, key: bytes)` → `PqcBinaryFormat`: Deserialize an authenticated envelope, its KMAC256 tag checked under `key` (at least 32 bytes) before its metadata is read. A reader that requires authentication calls this, never `from_bytes`
 - `with_flags(algorithm, flags, metadata, data)` → `PqcBinaryFormat`: Create with specific flags
+- `associated_data(algorithm, flags)` → `bytes`: The envelope's first eight bytes, for the payload AEAD's associated data
 
 **Methods**:
 - `to_bytes()` → `bytes`: Serialize to bytes
+- `to_bytes_authenticated(key: bytes)` → `bytes`: Serialize an authenticated envelope (flags `with_additional_auth()`)
+- `header_associated_data()` → `bytes`: This envelope's associated data, for decrypting
+- `metadata` → `PqcMetadata`: The metadata: IV, tag, KEM, signature and compression parameters, custom fields
 - `validate()`: Validate format structure
 - `algorithm()` → `Algorithm`: Get algorithm
 - `data()` → `bytes`: Get encrypted data

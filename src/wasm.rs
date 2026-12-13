@@ -53,6 +53,7 @@ impl WasmAlgorithm {
 
 /// WebAssembly wrapper for EncParameters
 #[wasm_bindgen]
+#[derive(Clone)]
 pub struct WasmEncParameters {
     inner: EncParameters,
 }
@@ -98,6 +99,7 @@ impl WasmEncParameters {
 
 /// WebAssembly wrapper for KemParameters
 #[wasm_bindgen]
+#[derive(Clone)]
 pub struct WasmKemParameters {
     inner: KemParameters,
 }
@@ -131,6 +133,7 @@ impl WasmKemParameters {
 
 /// WebAssembly wrapper for SigParameters
 #[wasm_bindgen]
+#[derive(Clone)]
 pub struct WasmSigParameters {
     inner: SigParameters,
 }
@@ -164,6 +167,7 @@ impl WasmSigParameters {
 
 /// WebAssembly wrapper for CompressionParameters
 #[wasm_bindgen]
+#[derive(Clone)]
 pub struct WasmCompressionParameters {
     inner: CompressionParameters,
 }
@@ -202,44 +206,125 @@ impl WasmCompressionParameters {
     }
 }
 
+/// `getParam(name)` and `setParam(name, value)` on a parameter wrapper: its
+/// further named parameters, as bytes
+macro_rules! named_params {
+    ($wrapper:ident) => {
+        #[wasm_bindgen]
+        impl $wrapper {
+            /// A named parameter, or undefined
+            #[wasm_bindgen(js_name = getParam)]
+            pub fn get_param(&self, name: &str) -> Option<Vec<u8>> {
+                self.inner.params.get(name).cloned()
+            }
+
+            /// Set a named parameter
+            #[wasm_bindgen(js_name = setParam)]
+            pub fn set_param(&mut self, name: String, value: Vec<u8>) {
+                self.inner.params.insert(name, value);
+            }
+
+            /// The named parameters' names, sorted
+            #[wasm_bindgen(js_name = paramNames)]
+            pub fn param_names(&self) -> Vec<String> {
+                let mut names: Vec<String> = self.inner.params.keys().cloned().collect();
+                names.sort();
+                names
+            }
+        }
+    };
+}
+
+named_params!(WasmEncParameters);
+named_params!(WasmKemParameters);
+named_params!(WasmSigParameters);
+named_params!(WasmCompressionParameters);
+
 /// WebAssembly wrapper for PqcMetadata
 #[wasm_bindgen]
+#[derive(Clone)]
 pub struct WasmPqcMetadata {
     enc_params: WasmEncParameters,
     kem_params: Option<WasmKemParameters>,
     sig_params: Option<WasmSigParameters>,
     compression_params: Option<WasmCompressionParameters>,
+    custom: HashMap<String, Vec<u8>>,
 }
 
 #[wasm_bindgen]
 impl WasmPqcMetadata {
     /// Create new metadata
     #[wasm_bindgen(constructor)]
-    pub fn new(enc_params: WasmEncParameters) -> Self {
+    pub fn new(enc_params: &WasmEncParameters) -> Self {
         Self {
-            enc_params,
+            enc_params: enc_params.clone(),
             kem_params: None,
             sig_params: None,
             compression_params: None,
+            custom: HashMap::new(),
         }
+    }
+
+    /// The encryption parameters (IV, tag)
+    #[wasm_bindgen(getter, js_name = encParams)]
+    pub fn enc_params(&self) -> WasmEncParameters {
+        self.enc_params.clone()
+    }
+
+    /// The KEM parameters, or undefined
+    #[wasm_bindgen(getter, js_name = kemParams)]
+    pub fn kem_params(&self) -> Option<WasmKemParameters> {
+        self.kem_params.clone()
+    }
+
+    /// The signature parameters, or undefined
+    #[wasm_bindgen(getter, js_name = sigParams)]
+    pub fn sig_params(&self) -> Option<WasmSigParameters> {
+        self.sig_params.clone()
+    }
+
+    /// The compression parameters, or undefined
+    #[wasm_bindgen(getter, js_name = compressionParams)]
+    pub fn compression_params(&self) -> Option<WasmCompressionParameters> {
+        self.compression_params.clone()
+    }
+
+    /// Add a custom field, written into the envelope's metadata
+    #[wasm_bindgen(js_name = addCustom)]
+    pub fn add_custom(&mut self, key: String, value: Vec<u8>) {
+        self.custom.insert(key, value);
+    }
+
+    /// A custom field, or undefined
+    #[wasm_bindgen(js_name = getCustom)]
+    pub fn get_custom(&self, key: &str) -> Option<Vec<u8>> {
+        self.custom.get(key).cloned()
+    }
+
+    /// The custom fields' names, sorted
+    #[wasm_bindgen(js_name = customKeys)]
+    pub fn custom_keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self.custom.keys().cloned().collect();
+        keys.sort();
+        keys
     }
 
     /// Set KEM parameters
     #[wasm_bindgen(js_name = setKemParams)]
-    pub fn set_kem_params(&mut self, kem_params: WasmKemParameters) {
-        self.kem_params = Some(kem_params);
+    pub fn set_kem_params(&mut self, kem_params: &WasmKemParameters) {
+        self.kem_params = Some(kem_params.clone());
     }
 
     /// Set signature parameters
     #[wasm_bindgen(js_name = setSigParams)]
-    pub fn set_sig_params(&mut self, sig_params: WasmSigParameters) {
-        self.sig_params = Some(sig_params);
+    pub fn set_sig_params(&mut self, sig_params: &WasmSigParameters) {
+        self.sig_params = Some(sig_params.clone());
     }
 
     /// Set compression parameters
     #[wasm_bindgen(js_name = setCompressionParams)]
-    pub fn set_compression_params(&mut self, compression_params: WasmCompressionParameters) {
-        self.compression_params = Some(compression_params);
+    pub fn set_compression_params(&mut self, compression_params: &WasmCompressionParameters) {
+        self.compression_params = Some(compression_params.clone());
     }
 
     fn to_rust(&self) -> PqcMetadata {
@@ -248,7 +333,29 @@ impl WasmPqcMetadata {
             sig_params: self.sig_params.as_ref().map(|s| s.inner.clone()),
             enc_params: self.enc_params.inner.clone(),
             compression_params: self.compression_params.as_ref().map(|c| c.inner.clone()),
-            custom: HashMap::new(),
+            custom: self.custom.clone(),
+        }
+    }
+
+    /// A parsed envelope's metadata, every field of it
+    fn from_rust(metadata: &PqcMetadata) -> Self {
+        Self {
+            enc_params: WasmEncParameters {
+                inner: metadata.enc_params.clone(),
+            },
+            kem_params: metadata
+                .kem_params
+                .clone()
+                .map(|inner| WasmKemParameters { inner }),
+            sig_params: metadata
+                .sig_params
+                .clone()
+                .map(|inner| WasmSigParameters { inner }),
+            compression_params: metadata
+                .compression_params
+                .clone()
+                .map(|inner| WasmCompressionParameters { inner }),
+            custom: metadata.custom.clone(),
         }
     }
 }
@@ -342,8 +449,8 @@ impl WasmPqcBinaryFormat {
     /// @returns {WasmPqcBinaryFormat} New instance
     #[wasm_bindgen(constructor)]
     pub fn new(
-        algorithm: WasmAlgorithm,
-        metadata: WasmPqcMetadata,
+        algorithm: &WasmAlgorithm,
+        metadata: &WasmPqcMetadata,
         data: Vec<u8>,
     ) -> WasmPqcBinaryFormat {
         let rust_metadata = metadata.to_rust();
@@ -360,9 +467,9 @@ impl WasmPqcBinaryFormat {
     /// @returns {WasmPqcBinaryFormat} New instance
     #[wasm_bindgen(js_name = withFlags)]
     pub fn with_flags(
-        algorithm: WasmAlgorithm,
-        flags: WasmFormatFlags,
-        metadata: WasmPqcMetadata,
+        algorithm: &WasmAlgorithm,
+        flags: &WasmFormatFlags,
+        metadata: &WasmPqcMetadata,
         data: Vec<u8>,
     ) -> WasmPqcBinaryFormat {
         let rust_metadata = metadata.to_rust();
@@ -391,6 +498,49 @@ impl WasmPqcBinaryFormat {
         let inner =
             PqcBinaryFormat::from_bytes(data).map_err(|e| JsValue::from_str(&e.to_string()))?;
         Ok(Self { inner })
+    }
+
+    /// Serialize an authenticated envelope (flags `withAdditionalAuth()`):
+    /// the layout `toBytes()` writes, then a KMAC256 tag under `key` (at
+    /// least 32 bytes)
+    #[wasm_bindgen(js_name = toBytesAuthenticated)]
+    pub fn to_bytes_authenticated(&self, key: &[u8]) -> Result<Vec<u8>, JsValue> {
+        self.inner
+            .to_bytes_authenticated(key)
+            .map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// Deserialize an authenticated envelope, its checksum and its KMAC256
+    /// tag under `key` checked before its metadata is read. A reader that
+    /// requires authentication calls this, never `fromBytes()`
+    #[wasm_bindgen(js_name = fromBytesAuthenticated)]
+    pub fn from_bytes_authenticated(
+        data: &[u8],
+        key: &[u8],
+    ) -> Result<WasmPqcBinaryFormat, JsValue> {
+        let inner = PqcBinaryFormat::from_bytes_authenticated(data, key)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        Ok(Self { inner })
+    }
+
+    /// The associated data a writer gives its AEAD for this algorithm and
+    /// these flags: the envelope's first eight bytes
+    #[wasm_bindgen(js_name = associatedData)]
+    pub fn associated_data(algorithm: &WasmAlgorithm, flags: &WasmFormatFlags) -> Vec<u8> {
+        PqcBinaryFormat::associated_data(algorithm.inner, flags.inner).to_vec()
+    }
+
+    /// This envelope's associated data: what a reader gives its AEAD
+    #[wasm_bindgen(js_name = headerAssociatedData)]
+    pub fn header_associated_data(&self) -> Vec<u8> {
+        self.inner.header_associated_data().to_vec()
+    }
+
+    /// The metadata: the encryption, KEM, signature and compression
+    /// parameters and the custom fields a reader needs
+    #[wasm_bindgen(getter)]
+    pub fn metadata(&self) -> WasmPqcMetadata {
+        WasmPqcMetadata::from_rust(self.inner.metadata())
     }
 
     /// Validate the format structure

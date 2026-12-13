@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"log"
 
-	pqc "github.com/PQCrypta/pqc-binary-format/bindings/go/v3"
+	pqc "github.com/PQCrypta/pqc-binary-format/bindings/go/v4"
 )
 
 func main() {
@@ -15,13 +15,19 @@ func main() {
 	fmt.Println("Example 1: Creating Hybrid Algorithm Format")
 	fmt.Println("--------------------------------------------")
 
-	metadata := []byte(`{
-		"algorithm": "Hybrid",
-		"kem": "ML-KEM-1024",
-		"signature": "ML-DSA-87",
-		"encryption": "AES-256-GCM",
-		"timestamp": "2026-01-10T00:00:00Z"
-	}`)
+	// The metadata section every binding reads: the AEAD's IV and tag, and
+	// custom fields (values are bytes)
+	metadata, err := pqc.MarshalMetadata(pqc.Metadata{
+		EncParams: pqc.EncParameters{IV: make([]byte, 12), Tag: make([]byte, 16)},
+		Custom: map[string][]byte{
+			"kem":       []byte("ML-KEM-1024"),
+			"signature": []byte("ML-DSA-87"),
+			"timestamp": []byte("2026-01-10T00:00:00Z"),
+		},
+	})
+	if err != nil {
+		log.Fatalf("Metadata failed: %v", err)
+	}
 
 	// Simulated encrypted data (in practice, this would be real encrypted data)
 	encryptedData := []byte("This is simulated encrypted data from a hybrid post-quantum algorithm")
@@ -86,7 +92,7 @@ func main() {
 	fmt.Println("----------------------------")
 
 	testData := make([]byte, 1024*1024) // 1 MB of data
-	testMeta := []byte(`{"test":"performance"}`)
+	testMeta, _ := pqc.MarshalMetadata(pqc.Metadata{EncParams: pqc.EncParameters{IV: make([]byte, 12), Tag: make([]byte, 16)}})
 
 	perfFormat := pqc.New(pqc.AlgorithmPostQuantum, testMeta, testData)
 	perfBinary, _ := perfFormat.Serialize()

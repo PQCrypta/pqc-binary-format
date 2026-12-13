@@ -3,8 +3,9 @@
 //! A standardized binary format for post-quantum cryptography encrypted data interchange.
 //!
 //! This crate implements **wire format version 1** (the `0x01` version byte, see
-//! [`PQC_BINARY_VERSION`]) as defined by `draft-riddel-pqc-binary-format-00`. The
-//! crate's own SemVer (2.x) is independent of the wire format version.
+//! [`PQC_BINARY_VERSION`]) as specified in PQC-001
+//! (<https://pqcrypta.com/pqcbv1/>). The crate's own SemVer (4.x) is
+//! independent of the wire format version.
 //!
 //! ## Overview
 //!
@@ -18,7 +19,11 @@
 //!
 //! - **Algorithm-agnostic**: Works with every identifier in the registry ([`Algorithm::ALL`])
 //! - **Self-describing metadata**: UTF-8 JSON parameters, compression settings, and custom fields
-//! - **Integrity verification**: SHA-256 checksum over all preceding bytes
+//! - **Corruption detection**: SHA-256 checksum over all preceding bytes (unkeyed:
+//!   it catches accidental damage; anyone who changes a byte can recompute it)
+//! - **Authentication**: with flag bit 2, a KMAC256 tag under a shared key
+//!   ([`PqcBinaryFormat::to_bytes_authenticated`]), and the header as the
+//!   payload AEAD's associated data ([`PqcBinaryFormat::associated_data`])
 //! - **Feature flags**: Compression, streaming, authentication, experimental features
 //! - **Extensible**: Custom parameters for algorithm-specific needs
 //! - **Cross-platform**: Little-endian encoding, interoperable across languages and platforms
@@ -36,7 +41,7 @@
 //! +-------------------+
 //! | Algorithm (2 bytes)| Algorithm identifier (little-endian)
 //! +-------------------+
-//! | Flags (1 byte)    | Feature flags (reserved, 0x00 in v1)
+//! | Flags (1 byte)    | Bits 0-3 defined, 4-7 reserved (zero)
 //! +-------------------+
 //! | Metadata Len (4)  | Length of metadata section (little-endian)
 //! +-------------------+
@@ -47,6 +52,8 @@
 //! | Data (var)        | Encrypted payload
 //! +-------------------+
 //! | Checksum (32)     | SHA-256 over all preceding bytes
+//! +-------------------+
+//! | Tag (32)          | Flag bit 2 only: KMAC256 over all preceding bytes
 //! +-------------------+
 //! ```
 //!
@@ -113,6 +120,7 @@
 #![allow(clippy::new_without_default)]
 
 pub mod algorithm;
+mod auth;
 pub mod error;
 pub mod format;
 pub mod metadata;
@@ -130,7 +138,7 @@ pub mod ffi;
 // Re-exports for convenience
 pub use algorithm::{Algorithm, Family};
 pub use error::{CryptoError, Result};
-pub use format::{FormatFlags, PqcBinaryFormat};
+pub use format::{AUTH_KEY_MIN_SIZE, AUTH_TAG_SIZE, FormatFlags, PqcBinaryFormat};
 pub use metadata::{
     CompressionParameters, EncParameters, KemParameters, PqcMetadata, SigParameters,
 };

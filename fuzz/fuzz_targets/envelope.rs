@@ -2,7 +2,8 @@
 //! the SHA-256 checksum right, so the input reaches the algorithm, the
 //! metadata and `validate()` instead of stopping at the checksum. The input is
 //! the algorithm ID (2 bytes), the flags (1), the metadata's length (2), then
-//! the metadata and the payload.
+//! the metadata and the payload. An envelope it accepts is also sealed and
+//! opened as an authenticated one.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
@@ -39,5 +40,24 @@ fuzz_target!(|input: &[u8]| {
             bytes,
             "serialization is a fixed point after one round"
         );
+
+        // The same content as an authenticated envelope reads back with its
+        // key, and with no other
+        let mut keyed = format.clone();
+        keyed.flags |= 0x04;
+        let sealed = keyed
+            .to_bytes_authenticated(&KEY)
+            .expect("an accepted envelope authenticates");
+        let opened = PqcBinaryFormat::from_bytes_authenticated(&sealed, &KEY)
+            .expect("and reads back with its key");
+        assert_eq!(opened.data(), payload, "the payload survives authentication");
+        let mut other = KEY;
+        other[0] ^= 1;
+        assert!(
+            PqcBinaryFormat::from_bytes_authenticated(&sealed, &other).is_err(),
+            "another key does not read it"
+        );
     }
 });
+
+const KEY: [u8; 32] = [0x42; 32];

@@ -1,6 +1,6 @@
 [package]
 name = "pqc-binary-format"
-version = "3.0.2"
+version = "4.0.0"
 edition = "2024"
 rust-version = "1.85"
 authors = ["PQCrypta <contact@pqcrypta.com>"]
@@ -21,7 +21,7 @@ crate-type = ["cdylib", "rlib"]
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
 # Metadata is a UTF-8 JSON object per the PQC Binary Format specification
-# (draft-riddel-pqc-binary-format-00, Section 5). serde_json's Map is a BTreeMap
+# (PQC-001, section 6.3). serde_json's Map is a BTreeMap
 # (preserve_order disabled) so object keys serialize in sorted order, giving the
 # deterministic metadata encoding the checksum requires.
 serde_json = "1.0"
@@ -30,7 +30,13 @@ serde_json = "1.0"
 base64 = "0.23"
 
 # Hashing for checksums
-sha2 = "0.10"
+sha2 = "0.11"
+# KMAC256 (SP 800-185) for authenticated envelopes, on cSHAKE256; the padded
+# key and the sponge are wiped after use
+cshake = { version = "0.2", features = ["zeroize"] }
+zeroize = "1.8"
+# Constant-time comparison of checksums and tags
+subtle = "2.6"
 
 # Error handling
 thiserror = "2.0"

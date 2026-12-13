@@ -10,7 +10,19 @@ fuzz_target!(|data: &[u8]| {
     if let Ok(format) = PqcBinaryFormat::from_bytes(data) {
         round_trip(&format);
     }
+    // The keyed reader answers too and never panics, and what it accepts
+    // seals again to the same bytes
+    if let Ok(format) = PqcBinaryFormat::from_bytes_authenticated(data, &KEY) {
+        let bytes = format
+            .to_bytes_authenticated(&KEY)
+            .expect("an accepted authenticated envelope serializes");
+        let again = PqcBinaryFormat::from_bytes_authenticated(&bytes, &KEY)
+            .expect("its serialization authenticates");
+        assert_eq!(again, format, "the content survives the round trip");
+    }
 });
+
+const KEY: [u8; 32] = [0x42; 32];
 
 fn round_trip(format: &PqcBinaryFormat) {
     let bytes = format.to_bytes().expect("an accepted envelope serializes");

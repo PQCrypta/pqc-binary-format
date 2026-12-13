@@ -1,9 +1,11 @@
-// Package pqcbinaryformat provides pure Go implementation of PQC Binary Format v1.0
+// Package pqcbinaryformat is a pure Go implementation of the PQC Binary
+// Format, wire format version 1 (PQC-001, https://pqcrypta.com/pqcbv1/).
 //
-// This package implements the PQC Binary Format specification for post-quantum
-// cryptographic data encapsulation. It provides constant-time parsing and
-// serialization of encrypted data with support for 47 cryptographic algorithms
-// including HQC, ML-KEM, ML-DSA, and SLH-DSA NIST FIPS standards.
+// It parses and serializes the envelope byte for byte as the Rust crate
+// does, for every algorithm identifier in the registry (the Rust crate's
+// tests hold this package's identifiers and names to it), and reads and
+// writes authenticated envelopes (FlagAuthenticated): a KMAC256 tag under a
+// shared key after the checksum.
 //
 // Example usage:
 //
@@ -24,6 +26,7 @@ package pqcbinaryformat
 import (
 	"bytes"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -187,6 +190,39 @@ var algorithmNames = map[uint16]string{
 	AlgorithmSlhDsaSha2_256f:           "SLH-DSA-SHA2-256f",
 }
 
+// Feature flags (PQC-001 section 3.2.4). The four high bits are reserved:
+// an envelope that sets one is refused.
+const (
+	// FlagCompression: the payload was compressed before it was encrypted
+	FlagCompression byte = 0x01
+	// FlagStreaming: the payload is one part of a stream
+	FlagStreaming byte = 0x02
+	// FlagAuthenticated: a KMAC256 tag under a shared key follows the
+	// checksum; written with SerializeAuthenticated, read with
+	// ParseAuthenticated
+	FlagAuthenticated byte = 0x04
+	// FlagExperimental: the envelope uses an experimental feature
+	FlagExperimental byte = 0x08
+
+	definedFlags byte = 0x0F
+)
+
+const (
+	// AuthTagSize is the size in bytes of an authenticated envelope's tag
+	AuthTagSize = 32
+	// AuthKeyMinSize is the shortest key an authenticated envelope is
+	// written or read with: KMAC256's 256-bit security strength
+	AuthKeyMinSize = 32
+
+	checksumSize = 32
+	// The bytes before the metadata: magic, version, algorithm, flags, length
+	headerSize = 12
+)
+
+// authCustomization is KMAC256's customization string S for the tag (SP
+// 800-185 section 4.2).
+var authCustomization = []byte("PQC binary format v1 authentication tag")
+
 // Errors
 var (
 	ErrInvalidMagic    = errors.New("invalid magic bytes")
@@ -194,6 +230,20 @@ var (
 	ErrInvalidChecksum = errors.New("invalid checksum")
 	ErrInvalidLength   = errors.New("invalid data length")
 	ErrBufferTooSmall  = errors.New("buffer too small")
+	// ErrUnknownAlgorithm: the identifier is not in the registry
+	ErrUnknownAlgorithm = errors.New("unknown algorithm identifier")
+	// ErrReservedFlags: a reserved flag bit (0x10 to 0x80) is set
+	ErrReservedFlags = errors.New("reserved flag bits set")
+	// ErrAuthenticationKeyRequired: the envelope sets FlagAuthenticated, so
+	// it is written and read with a key
+	ErrAuthenticationKeyRequired = errors.New("the envelope is authenticated (flag 0x04): write and read it with a key")
+	// ErrNotAuthenticated: a keyed reader or writer was given an envelope
+	// without FlagAuthenticated, which carries no tag
+	ErrNotAuthenticated = errors.New("the envelope is not authenticated (flag 0x04 clear): it carries no tag")
+	// ErrAuthenticationFailed: the tag is not the key's for these bytes
+	ErrAuthenticationFailed = errors.New("authentication tag verification failed")
+	// ErrShortKey: an authentication key is shorter than AuthKeyMinSize
+	ErrShortKey = errors.New("an authentication key is at least 32 bytes")
 )
 
 // PqcBinaryFormat represents a PQC Binary Format structure
@@ -207,7 +257,8 @@ type PqcBinaryFormat struct {
 	// Algorithm identifier (16-bit)
 	AlgorithmID uint16
 
-	// Feature flags (reserved, MUST be 0x00 in version 0x01)
+	// Feature flags (FlagCompression, FlagStreaming, FlagAuthenticated,
+	// FlagExperimental); the high four bits are reserved
 	Flags byte
 
 	// Metadata length (32-bit)
@@ -242,133 +293,171 @@ func New(algorithmID uint16, metadata, data []byte) *PqcBinaryFormat {
 	return format
 }
 
-// Parse parses a PQC Binary Format from bytes
+// Parse parses a PQC Binary Format from bytes, verifying its checksum. An
+// authenticated envelope (FlagAuthenticated) is refused: it is read with
+// ParseAuthenticated.
 func Parse(data []byte) (*PqcBinaryFormat, error) {
-	if len(data) < 52 { // Minimum size: 4 + 1 + 2 + 1 + 4 + 8 + 32 = 52 bytes
+	return parse(data, nil)
+}
+
+// ParseAuthenticated parses an authenticated envelope, checking its
+// checksum and then its KMAC256 tag under key before anything of it is
+// returned. A reader that requires authentication calls this, never Parse:
+// an envelope whose flag was cleared, its tag dropped and its checksum
+// recomputed is refused here (ErrNotAuthenticated), though Parse reads it.
+func ParseAuthenticated(data, key []byte) (*PqcBinaryFormat, error) {
+	if len(key) < AuthKeyMinSize {
+		return nil, ErrShortKey
+	}
+	return parse(data, key)
+}
+
+// parse is both readers: the fixed fields, the lengths (each checked against
+// the bytes there before it is used as an index), the checksum, and the tag
+// where a key is given.
+func parse(data, key []byte) (*PqcBinaryFormat, error) {
+	keyed := key != nil
+	trailer := checksumSize
+	if keyed {
+		trailer += AuthTagSize
+	}
+	// The smallest envelope: header, empty metadata, data length, empty
+	// data, trailer (52 bytes, or 84 authenticated)
+	if len(data) < headerSize+8+trailer {
 		return nil, ErrBufferTooSmall
 	}
-
-	format := &PqcBinaryFormat{}
-	offset := 0
-
-	// Parse magic bytes
-	format.Magic = data[offset : offset+4]
-	if !bytes.Equal(format.Magic, MagicBytes) {
+	if !bytes.Equal(data[:4], MagicBytes) {
 		return nil, ErrInvalidMagic
 	}
-	offset += 4
-
-	// Parse version
-	format.Version = data[offset]
-	if format.Version != Version1 {
+	if data[4] != Version1 {
 		return nil, ErrInvalidVersion
 	}
-	offset += 1
+	algorithmID := binary.LittleEndian.Uint16(data[5:7])
+	if _, ok := algorithmNames[algorithmID]; !ok {
+		return nil, ErrUnknownAlgorithm
+	}
+	flags := data[7]
+	if flags&^definedFlags != 0 {
+		return nil, ErrReservedFlags
+	}
+	authenticated := flags&FlagAuthenticated != 0
+	if authenticated && !keyed {
+		return nil, ErrAuthenticationKeyRequired
+	}
+	if !authenticated && keyed {
+		return nil, ErrNotAuthenticated
+	}
 
-	// Parse algorithm ID (little-endian)
-	format.AlgorithmID = binary.LittleEndian.Uint16(data[offset : offset+2])
-	offset += 2
-
-	// Parse flags
-	format.Flags = data[offset]
-	offset += 1
-
-	// Parse metadata length (little-endian)
-	format.MetadataLen = binary.LittleEndian.Uint32(data[offset : offset+4])
-	offset += 4
-
-	// Parse metadata
-	if int(format.MetadataLen) > len(data)-offset-32 {
+	// What the metadata and the data share
+	rest := uint64(len(data) - headerSize - 8 - trailer)
+	metadataLen := binary.LittleEndian.Uint32(data[8:12])
+	if uint64(metadataLen) > rest {
 		return nil, ErrInvalidLength
 	}
-	if format.MetadataLen > 0 {
-		format.Metadata = data[offset : offset+int(format.MetadataLen)]
-		offset += int(format.MetadataLen)
-	}
-
-	// Parse data length (little-endian)
-	format.DataLen = binary.LittleEndian.Uint64(data[offset : offset+8])
-	offset += 8
-
-	// Validate total length
-	totalLen := 52 + int(format.MetadataLen) + int(format.DataLen)
-	if len(data) != totalLen {
+	metaEnd := headerSize + int(metadataLen)
+	dataLen := binary.LittleEndian.Uint64(data[metaEnd : metaEnd+8])
+	if dataLen != rest-uint64(metadataLen) {
 		return nil, ErrInvalidLength
 	}
+	dataStart := metaEnd + 8
+	dataEnd := dataStart + int(dataLen)
+	checksumEnd := dataEnd + checksumSize
 
-	// Parse data (metadata was already consumed before the data length field)
-	if format.DataLen > 0 {
-		format.Data = data[offset : offset+int(format.DataLen)]
-		offset += int(format.DataLen)
-	}
-
-	// Parse checksum
-	copy(format.Checksum[:], data[offset:offset+32])
-	offset += 32
-
-	// Verify checksum
-	if !format.VerifyChecksum() {
+	// The checksum, then the tag, over the bytes as they arrived, compared
+	// in constant time
+	sum := sha256.Sum256(data[:dataEnd])
+	if subtle.ConstantTimeCompare(sum[:], data[dataEnd:checksumEnd]) != 1 {
 		return nil, ErrInvalidChecksum
 	}
+	if keyed {
+		tag := kmac256(key, data[:checksumEnd], AuthTagSize, authCustomization)
+		if subtle.ConstantTimeCompare(tag, data[checksumEnd:]) != 1 {
+			return nil, ErrAuthenticationFailed
+		}
+	}
+	// The metadata, once the bytes are verified: what every binding reads
+	if _, err := ParseMetadata(data[headerSize:metaEnd]); err != nil {
+		return nil, err
+	}
 
+	format := &PqcBinaryFormat{
+		Magic:       data[0:4],
+		Version:     data[4],
+		AlgorithmID: algorithmID,
+		Flags:       flags,
+		MetadataLen: metadataLen,
+		DataLen:     dataLen,
+	}
+	if metadataLen > 0 {
+		format.Metadata = data[headerSize:metaEnd]
+	}
+	if dataLen > 0 {
+		format.Data = data[dataStart:dataEnd]
+	}
+	copy(format.Checksum[:], data[dataEnd:checksumEnd])
 	return format, nil
 }
 
-// Serialize serializes the format to bytes with checksum
+// Serialize serializes the format to bytes with its checksum. An
+// authenticated envelope (FlagAuthenticated) is refused: it is written with
+// SerializeAuthenticated.
 func (f *PqcBinaryFormat) Serialize() ([]byte, error) {
-	// Calculate total size
-	totalSize := 52 + len(f.Metadata) + len(f.Data)
-	buf := make([]byte, totalSize)
-	offset := 0
-
-	// Write magic bytes
-	copy(buf[offset:], MagicBytes)
-	offset += 4
-
-	// Write version
-	buf[offset] = f.Version
-	offset += 1
-
-	// Write algorithm ID (little-endian)
-	binary.LittleEndian.PutUint16(buf[offset:], f.AlgorithmID)
-	offset += 2
-
-	// Write flags
-	buf[offset] = f.Flags
-	offset += 1
-
-	// Write metadata length (little-endian)
-	binary.LittleEndian.PutUint32(buf[offset:], uint32(len(f.Metadata)))
-	offset += 4
-
-	// Write metadata
-	if len(f.Metadata) > 0 {
-		copy(buf[offset:], f.Metadata)
-		offset += len(f.Metadata)
+	if f.Flags&FlagAuthenticated != 0 {
+		return nil, ErrAuthenticationKeyRequired
 	}
-
-	// Write data length (little-endian)
-	binary.LittleEndian.PutUint64(buf[offset:], uint64(len(f.Data)))
-	offset += 8
-
-	// Write data
-	if len(f.Data) > 0 {
-		copy(buf[offset:], f.Data)
-		offset += len(f.Data)
-	}
-
-	// Calculate checksum (everything except the checksum field itself)
-	checksumData := buf[:offset]
-	checksum := sha256.Sum256(checksumData)
-	copy(buf[offset:], checksum[:])
-
-	// Store checksum in struct
-	f.Checksum = checksum
-
-	return buf, nil
+	return f.serialize()
 }
 
-// VerifyChecksum verifies the SHA-256 checksum
+// SerializeAuthenticated serializes an authenticated envelope
+// (FlagAuthenticated): the layout Serialize writes, then a 32-byte tag,
+// KMAC256(key, every byte before the tag, 256 bits, "PQC binary format v1
+// authentication tag"). Unlike the checksum, which anyone can recompute
+// after changing a byte, the tag can be made only with the key.
+func (f *PqcBinaryFormat) SerializeAuthenticated(key []byte) ([]byte, error) {
+	if f.Flags&FlagAuthenticated == 0 {
+		return nil, ErrNotAuthenticated
+	}
+	if len(key) < AuthKeyMinSize {
+		return nil, ErrShortKey
+	}
+	buf, err := f.serialize()
+	if err != nil {
+		return nil, err
+	}
+	return append(buf, kmac256(key, buf, AuthTagSize, authCustomization)...), nil
+}
+
+// serialize writes the layout of PQC-001 section 3.1, the checksum last.
+func (f *PqcBinaryFormat) serialize() ([]byte, error) {
+	if f.Version != Version1 {
+		return nil, ErrInvalidVersion
+	}
+	if _, ok := algorithmNames[f.AlgorithmID]; !ok {
+		return nil, ErrUnknownAlgorithm
+	}
+	if f.Flags&^definedFlags != 0 {
+		return nil, ErrReservedFlags
+	}
+	// The metadata as every binding reads it (MarshalMetadata writes it so)
+	if _, err := ParseMetadata(f.Metadata); err != nil {
+		return nil, err
+	}
+	buf := make([]byte, 0, headerSize+len(f.Metadata)+8+len(f.Data)+checksumSize+AuthTagSize)
+	buf = append(buf, MagicBytes...)
+	buf = append(buf, f.Version)
+	buf = binary.LittleEndian.AppendUint16(buf, f.AlgorithmID)
+	buf = append(buf, f.Flags)
+	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(f.Metadata)))
+	buf = append(buf, f.Metadata...)
+	buf = binary.LittleEndian.AppendUint64(buf, uint64(len(f.Data)))
+	buf = append(buf, f.Data...)
+	f.Checksum = sha256.Sum256(buf)
+	return append(buf, f.Checksum[:]...), nil
+}
+
+// VerifyChecksum verifies the SHA-256 checksum, in constant time. It detects
+// accidental damage: anyone who changes a byte can recompute it, which is
+// what an authenticated envelope's tag is for.
 func (f *PqcBinaryFormat) VerifyChecksum() bool {
 	// Reconstruct the data that was checksummed
 	buf := new(bytes.Buffer)
@@ -395,11 +484,30 @@ func (f *PqcBinaryFormat) VerifyChecksum() bool {
 
 	buf.Write(f.Data)
 
-	// Calculate checksum
 	calculated := sha256.Sum256(buf.Bytes())
+	return subtle.ConstantTimeCompare(calculated[:], f.Checksum[:]) == 1
+}
 
-	// Constant-time comparison
-	return bytes.Equal(calculated[:], f.Checksum[:])
+// AssociatedData is what a writer gives its AEAD (AES-256-GCM,
+// ChaCha20-Poly1305) as associated data when it encrypts the payload: the
+// envelope's first eight bytes, magic || version || algorithm ID (LE) ||
+// flags, known before the ciphertext is. Bound so, the payload decrypts only
+// under the header it was written with: a swapped algorithm identifier, or a
+// cleared authentication flag with its tag dropped, fails the AEAD's own tag
+// check though the checksum was recomputed.
+func AssociatedData(algorithmID uint16, flags byte) [8]byte {
+	var aad [8]byte
+	copy(aad[:4], MagicBytes)
+	aad[4] = Version1
+	binary.LittleEndian.PutUint16(aad[5:7], algorithmID)
+	aad[7] = flags
+	return aad
+}
+
+// HeaderAssociatedData is this envelope's AssociatedData: what a reader
+// gives its AEAD when it decrypts the payload.
+func (f *PqcBinaryFormat) HeaderAssociatedData() [8]byte {
+	return AssociatedData(f.AlgorithmID, f.Flags)
 }
 
 // AlgorithmName returns the human-readable algorithm name
@@ -420,9 +528,14 @@ func (f *PqcBinaryFormat) IsQuantumResistant() bool {
 	return true
 }
 
-// Size returns the total size of the serialized format in bytes
+// Size returns the total size of the serialized format in bytes, with the
+// tag for an authenticated envelope
 func (f *PqcBinaryFormat) Size() int {
-	return 52 + len(f.Metadata) + len(f.Data)
+	size := headerSize + len(f.Metadata) + 8 + len(f.Data) + checksumSize
+	if f.Flags&FlagAuthenticated != 0 {
+		size += AuthTagSize
+	}
+	return size
 }
 
 // String returns a string representation of the format

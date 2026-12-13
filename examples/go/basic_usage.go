@@ -12,7 +12,7 @@ import (
 	"log"
 	"strings"
 
-	pqc "github.com/PQCrypta/pqc-binary-format/bindings/go/v3"
+	pqc "github.com/PQCrypta/pqc-binary-format/bindings/go/v4"
 )
 
 func main() {
@@ -29,8 +29,12 @@ func main() {
 	// Step 1: Create encryption parameters (IV + tag travel in the metadata block)
 	fmt.Println("Step 1: Creating encryption parameters...")
 	iv := []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12} // 12-byte nonce
-	tag := make([]byte, 16)                              // 16-byte authentication tag
-	metadata := append(append([]byte{}, iv...), tag...)
+	tag := make([]byte, 16)                             // 16-byte authentication tag
+	// The metadata section every binding reads: canonical JSON, bytes in base64
+	metadata, err := pqc.MarshalMetadata(pqc.Metadata{EncParams: pqc.EncParameters{IV: iv, Tag: tag}})
+	if err != nil {
+		log.Fatalf("Metadata failed: %v", err)
+	}
 	fmt.Printf("  ✓ IV: %d bytes\n", len(iv))
 	fmt.Printf("  ✓ Tag: %d bytes\n", len(tag))
 	fmt.Printf("  ✓ Metadata: %d bytes\n", len(metadata))

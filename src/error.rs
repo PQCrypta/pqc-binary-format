@@ -32,6 +32,20 @@ pub enum CryptoError {
     #[error("Checksum validation failed")]
     ChecksumMismatch,
 
+    /// The envelope sets the authentication flag (bit 2): it is written with
+    /// `to_bytes_authenticated` and read with `from_bytes_authenticated`
+    #[error("The envelope is authenticated (flag 0x04): write and read it with a key")]
+    AuthenticationKeyRequired,
+
+    /// A keyed reader or writer was given an envelope without the
+    /// authentication flag (bit 2): it carries no tag
+    #[error("The envelope is not authenticated (flag 0x04 clear): it carries no tag")]
+    NotAuthenticated,
+
+    /// The authentication tag is not the given key's for these bytes
+    #[error("Authentication tag verification failed")]
+    AuthenticationFailed,
+
     /// Invalid magic bytes
     #[error("Invalid magic bytes")]
     InvalidMagic,
