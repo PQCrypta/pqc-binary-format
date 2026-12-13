@@ -327,9 +327,13 @@ fn every_flag_is_independent() {
     assert!(!experimental.has_streaming());
     assert!(!experimental.has_additional_auth());
 
+    // Bit 2 makes it an authenticated envelope, written and read with a key
+    let key = [0x5A; 32];
     let format = PqcBinaryFormat::with_flags(Algorithm::Hybrid, all, metadata(), vec![7]);
-    let parsed = PqcBinaryFormat::from_bytes(&format.to_bytes().unwrap()).unwrap();
+    let bytes = format.to_bytes_authenticated(&key).unwrap();
+    let parsed = PqcBinaryFormat::from_bytes_authenticated(&bytes, &key).unwrap();
     assert_eq!(parsed.flags(), all);
+    assert_eq!(format.total_size(), bytes.len());
 }
 
 #[test]

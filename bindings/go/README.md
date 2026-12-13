@@ -6,7 +6,7 @@ Pure Go implementation of the PQC Binary Format v1.0 specification, providing a 
 
 ✅ **Pure Go** - No CGO, no external dependencies
 ✅ **Fully Portable** - Works on any platform Go supports
-✅ **31+ Algorithms** - Support for all PQC Binary Format algorithms
+✅ **Every algorithm identifier** in the registry (the Rust crate's tests hold this package's list to it)
 ✅ **Constant-time operations** - Side-channel resistant parsing
 ✅ **Zero-copy where possible** - Optimized for performance
 ✅ **100% Test Coverage** - Comprehensive test suite
@@ -15,7 +15,7 @@ Pure Go implementation of the PQC Binary Format v1.0 specification, providing a 
 ## Installation
 
 ```bash
-go get github.com/PQCrypta/pqc-binary-format/bindings/go/v3
+go get github.com/PQCrypta/pqc-binary-format/bindings/go/v4
 ```
 
 No build dependencies required - pure Go!
@@ -28,12 +28,17 @@ package main
 import (
     "fmt"
     "log"
-    pqc "github.com/PQCrypta/pqc-binary-format/bindings/go/v3"
+    pqc "github.com/PQCrypta/pqc-binary-format/bindings/go/v4"
 )
 
 func main() {
-    // Create metadata and encrypted data
-    metadata := []byte(`{"algorithm":"Hybrid","encryption":"AES-256-GCM"}`)
+    // The metadata section every binding reads, and the encrypted data
+    metadata, err := pqc.MarshalMetadata(pqc.Metadata{
+        EncParams: pqc.EncParameters{IV: iv, Tag: tag}, // the AEAD's nonce and tag
+    })
+    if err != nil {
+        log.Fatal(err)
+    }
     encryptedData := []byte("your encrypted data here")
 
     // Create new PQC Binary Format
@@ -97,6 +102,31 @@ if err != nil {
 }
 ```
 
+Parse also refuses an unknown algorithm identifier, a reserved flag bit and a
+metadata section the other bindings cannot read, as the Rust crate does, and
+an authenticated envelope, which is read with `ParseAuthenticated`.
+
+#### `ParseAuthenticated(data, key []byte) (*PqcBinaryFormat, error)`
+
+Parse an authenticated envelope (`FlagAuthenticated`): its checksum, then its
+KMAC256 tag under `key` (at least 32 bytes), before anything of it is
+returned. A reader that requires authentication calls this, never `Parse`.
+
+### Metadata
+
+`Metadata` (`EncParams`, `KemParams`, `SigParams`, `CompressionParams`,
+`Custom`) is the metadata section's content. `MarshalMetadata(m)` writes it as
+the canonical JSON the Rust crate writes (sorted keys, byte values in base64),
+`ParseMetadata(section)` reads one, `NewWithMetadata(algorithmID, flags, m,
+data)` builds a format from it and `format.ParsedMetadata()` reads it back:
+
+```go
+section, err := pqc.MarshalMetadata(pqc.Metadata{
+    EncParams: pqc.EncParameters{IV: iv, Tag: tag},
+})
+format := pqc.New(pqc.AlgorithmMlKem1024, section, ciphertext)
+```
+
 ### Methods
 
 #### `Serialize() ([]byte, error)`
@@ -105,9 +135,23 @@ Serialize the format to bytes with SHA-256 checksum.
 
 **Returns**: `[]byte, error`
 
+#### `SerializeAuthenticated(key []byte) ([]byte, error)`
+
+Serialize an authenticated envelope (`Flags` has `FlagAuthenticated`): the
+layout `Serialize` writes, then a KMAC256 tag under `key`, the same bytes the
+other bindings write.
+
+#### `AssociatedData(algorithmID uint16, flags byte) [8]byte` and `HeaderAssociatedData() [8]byte`
+
+The envelope's first eight bytes: what a writer gives its AEAD as associated
+data when it encrypts the payload, and a reader when it decrypts, so a swapped
+algorithm identifier or changed flags fails the AEAD's tag check.
+
 #### `VerifyChecksum() bool`
 
-Verify the SHA-256 checksum using constant-time comparison.
+Verify the SHA-256 checksum using constant-time comparison. The checksum
+detects accidental damage; anyone who changes a byte can recompute it, which
+is what an authenticated envelope's tag is for.
 
 **Returns**: `bool`
 
@@ -224,7 +268,7 @@ Total size: `51 + len(metadata) + len(data)` bytes
 ### Example 1: Basic Usage
 
 ```go
-metadata := []byte(`{"encryption":"AES-256-GCM"}`)
+metadata, _ := pqc.MarshalMetadata(pqc.Metadata{EncParams: pqc.EncParameters{IV: iv, Tag: tag}})
 data := []byte("encrypted payload")
 
 format := pqc.New(pqc.AlgorithmHybrid, metadata, data)
@@ -263,7 +307,7 @@ binary[len(binary)-1] ^= 0xFF
 
 parsed, err := pqc.Parse(binary)
 if err == pqc.ErrInvalidChecksum {
-    fmt.Println("Checksum validation caught corruption!")
+    fmt.Println("Checksum validation caught accidental damage")
 }
 ```
 
@@ -338,7 +382,7 @@ at your option.
 ## Links
 
 - **GitHub Repository**: https://github.com/PQCrypta/pqc-binary-format
-- **Documentation**: https://pkg.go.dev/github.com/PQCrypta/pqc-binary-format/bindings/go/v3
+- **Documentation**: https://pkg.go.dev/github.com/PQCrypta/pqc-binary-format/bindings/go/v4
 - **White Paper**: https://pqcrypta.com/pqcbv1/
 - **Rust Crate**: https://crates.io/crates/pqc-binary-format
 - **Python Package**: https://pypi.org/project/pqc-binary-format/

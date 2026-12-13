@@ -152,7 +152,17 @@ Metadata container.
 
 **Constructor**: `new WasmPqcMetadata(encParams: WasmEncParameters)`
 
+Arguments of the binding's own classes are borrowed, never consumed: an
+algorithm, flags or metadata object stays usable after it is passed.
+
+**Getters**: `encParams`, `kemParams`, `sigParams`, `compressionParams`
+(each parameter object also has `getParam(name)`, `setParam(name, value)`
+and `paramNames()`)
+
 **Methods**:
+- `addCustom(key: string, value: Uint8Array): void` - Add a custom field
+- `getCustom(key: string): Uint8Array | undefined` - A custom field
+- `customKeys(): string[]` - The custom fields' names
 - `setKemParams(kemParams: WasmKemParameters): void` - Set KEM parameters
 - `setSigParams(sigParams: WasmSigParameters): void` - Set signature parameters
 - `setCompressionParams(compressionParams: WasmCompressionParameters): void` - Set compression parameters
@@ -165,11 +175,11 @@ Feature flags.
 **Methods**:
 - `withCompression(): WasmFormatFlags` - Enable compression flag
 - `withStreaming(): WasmFormatFlags` - Enable streaming flag
-- `withAdditionalAuth(): WasmFormatFlags` - Enable additional auth flag
+- `withAdditionalAuth(): WasmFormatFlags` - Make the envelope authenticated (a KMAC256 tag under a shared key; written with `toBytesAuthenticated`)
 - `withExperimental(): WasmFormatFlags` - Enable experimental features flag
 - `hasCompression(): boolean` - Check compression flag
 - `hasStreaming(): boolean` - Check streaming flag
-- `hasAdditionalAuth(): boolean` - Check additional auth flag
+- `hasAdditionalAuth(): boolean` - Check whether the envelope is authenticated
 - `hasExperimental(): boolean` - Check experimental features flag
 
 #### `WasmPqcBinaryFormat`
@@ -178,11 +188,17 @@ Main PQC binary format class.
 **Constructor**: `new WasmPqcBinaryFormat(algorithm: WasmAlgorithm, metadata: WasmPqcMetadata, data: Uint8Array)`
 
 **Static Methods**:
-- `fromBytes(data: Uint8Array): WasmPqcBinaryFormat` - Deserialize from bytes
+- `fromBytes(data: Uint8Array): WasmPqcBinaryFormat` - Deserialize from bytes (refuses an authenticated envelope)
+- `fromBytesAuthenticated(data: Uint8Array, key: Uint8Array): WasmPqcBinaryFormat` - Deserialize an authenticated envelope, its KMAC256 tag checked under `key` (at least 32 bytes) before its metadata is read; a reader that requires authentication calls this, never `fromBytes`
 - `withFlags(algorithm: WasmAlgorithm, flags: WasmFormatFlags, metadata: WasmPqcMetadata, data: Uint8Array): WasmPqcBinaryFormat` - Create with flags
+- `associatedData(algorithm: WasmAlgorithm, flags: WasmFormatFlags): Uint8Array` - The envelope's first eight bytes, for the payload AEAD's associated data
+
+**Getters**: `metadata` (the IV, tag, KEM, signature and compression parameters and custom fields), `algorithm`, `data`, `flags`
 
 **Methods**:
 - `toBytes(): Uint8Array` - Serialize to bytes
+- `toBytesAuthenticated(key: Uint8Array): Uint8Array` - Serialize an authenticated envelope (flags `withAdditionalAuth()`)
+- `headerAssociatedData(): Uint8Array` - This envelope's associated data, for decrypting
 - `validate(): void` - Validate format structure (throws on error)
 - `totalSize(): number` - Get total serialized size
 

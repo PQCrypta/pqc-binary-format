@@ -7,7 +7,7 @@ A release is a tag. Pushing `vX.Y.Z` publishes that version everywhere:
 | [crates.io](https://crates.io/crates/pqc-binary-format) | `publish.yml` | Trusted publishing (OIDC), environment `crates-io` | [![crates.io](https://img.shields.io/crates/v/pqc-binary-format)](https://crates.io/crates/pqc-binary-format) |
 | [PyPI](https://pypi.org/project/pqc-binary-format/) | `publish-python.yml` | Trusted publishing (OIDC) | [![PyPI](https://img.shields.io/pypi/v/pqc-binary-format)](https://pypi.org/project/pqc-binary-format/) |
 | [npm](https://www.npmjs.com/package/pqc-binary-format) | `publish-npm.yml` | Trusted publishing (OIDC), npm 11.5.1 or later | [![npm](https://img.shields.io/npm/v/pqc-binary-format)](https://www.npmjs.com/package/pqc-binary-format) |
-| [Go module proxy](https://pkg.go.dev/github.com/PQCrypta/pqc-binary-format/bindings/go/v3) | `go-module-tag.yml` | `GITHUB_TOKEN` (pushes the `bindings/go/` tag) | [![Go](https://img.shields.io/github/v/tag/PQCrypta/pqc-binary-format?filter=bindings%2Fgo%2Fv3*&label=go)](https://pkg.go.dev/github.com/PQCrypta/pqc-binary-format/bindings/go/v3) |
+| [Go module proxy](https://pkg.go.dev/github.com/PQCrypta/pqc-binary-format/bindings/go/v4) | `go-module-tag.yml` | `GITHUB_TOKEN` (pushes the `bindings/go/` tag) | [![Go](https://img.shields.io/github/v/tag/PQCrypta/pqc-binary-format?filter=bindings%2Fgo%2Fv4*&label=go)](https://pkg.go.dev/github.com/PQCrypta/pqc-binary-format/bindings/go/v4) |
 
 No workflow holds a registry token. Each one skips a version that is
 already published, so running one again is safe.
@@ -58,21 +58,21 @@ The tag runs:
 
 From v2, Go requires the major version at the end of the module path
 (semantic import versioning). The module is
-`github.com/PQCrypta/pqc-binary-format/bindings/go/v3` from 3.0.0 (it was
-`…/bindings/go/v2` for 2.x); at v4 it becomes `…/bindings/go/v4`. `go-module-tag.yml` refuses a tag whose major version
+`github.com/PQCrypta/pqc-binary-format/bindings/go/v4` from 4.0.0 (it was
+`…/bindings/go/v3` for 3.x and `…/bindings/go/v2` for 2.x). `go-module-tag.yml` refuses a tag whose major version
 the path does not carry. The 2.0.x tags were made before this was right,
 which is why the proxy still serves 1.0.14:
 
 ```bash
-go get github.com/PQCrypta/pqc-binary-format/bindings/go/v3
+go get github.com/PQCrypta/pqc-binary-format/bindings/go/v4
 ```
 
 ## Checking a release
 
 ```bash
-v=3.0.0
+v=4.0.0
 curl -s https://crates.io/api/v1/crates/pqc-binary-format | jq -r .crate.max_version
 curl -s https://pypi.org/pypi/pqc-binary-format/json | jq -r '.urls[].filename'
 npm view pqc-binary-format version dist.attestations.url
-curl -s "https://proxy.golang.org/github.com/!p!q!crypta/pqc-binary-format/bindings/go/v3/@v/v$v.info"
+curl -s "https://proxy.golang.org/github.com/!p!q!crypta/pqc-binary-format/bindings/go/v4/@v/v$v.info"
 ```

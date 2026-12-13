@@ -7,6 +7,21 @@ import (
 	"testing"
 )
 
+// section is a metadata section every binding reads: an IV and tag, and
+// what the case adds
+func section(t testing.TB, m Metadata) []byte {
+	t.Helper()
+	if m.EncParams.IV == nil {
+		m.EncParams.IV = bytes.Repeat([]byte{1}, 12)
+		m.EncParams.Tag = bytes.Repeat([]byte{2}, 16)
+	}
+	out, err := MarshalMetadata(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
 func TestNew(t *testing.T) {
 	metadata := []byte(`{"key":"value"}`)
 	data := []byte("encrypted data here")
@@ -44,26 +59,31 @@ func TestSerializeAndParse(t *testing.T) {
 		{
 			name:        "Classical algorithm",
 			algorithmID: AlgorithmClassical,
-			metadata:    []byte(`{"encryption":"AES-256-GCM"}`),
+			metadata:    section(t, Metadata{Custom: map[string][]byte{"encryption": []byte("AES-256-GCM")}}),
 			data:        []byte("test encrypted data"),
 		},
 		{
 			name:        "Hybrid algorithm",
 			algorithmID: AlgorithmHybrid,
-			metadata:    []byte(`{"kem":"ML-KEM-1024","sig":"ML-DSA-87"}`),
-			data:        []byte("quantum-resistant encrypted data"),
+			metadata: section(t, Metadata{
+				KemParams: &KemParameters{PublicKey: []byte{3, 4}, Ciphertext: []byte{5, 6}},
+				SigParams: &SigParameters{PublicKey: []byte{7}, Signature: []byte{8, 9}},
+			}),
+			data: []byte("quantum-resistant encrypted data"),
 		},
 		{
-			name:        "Empty metadata",
+			name:        "Minimal metadata",
 			algorithmID: AlgorithmPostQuantum,
-			metadata:    []byte{},
-			data:        []byte("data with no metadata"),
+			metadata:    section(t, Metadata{}),
+			data:        []byte("data with only an IV and tag"),
 		},
 		{
 			name:        "Large data",
 			algorithmID: AlgorithmMlKem1024,
-			metadata:    []byte(`{"test":"value"}`),
-			data:        make([]byte, 10000),
+			metadata: section(t, Metadata{CompressionParams: &CompressionParameters{
+				Algorithm: "zstd", Level: 3, OriginalSize: 20000,
+			}}),
+			data: make([]byte, 10000),
 		},
 	}
 
@@ -144,13 +164,16 @@ func TestParseBufferTooSmall(t *testing.T) {
 
 func TestParseInvalidChecksum(t *testing.T) {
 	// Create valid format
-	format := New(AlgorithmHybrid, []byte("metadata"), []byte("data"))
-	serialized, _ := format.Serialize()
+	format := New(AlgorithmHybrid, section(t, Metadata{}), []byte("data"))
+	serialized, err := format.Serialize()
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	// Corrupt checksum
 	serialized[len(serialized)-1] ^= 0xFF
 
-	_, err := Parse(serialized)
+	_, err = Parse(serialized)
 	if err != ErrInvalidChecksum {
 		t.Errorf("Expected ErrInvalidChecksum, got %v", err)
 	}
@@ -282,7 +305,7 @@ func TestString(t *testing.T) {
 }
 
 func BenchmarkSerialize(b *testing.B) {
-	metadata := []byte(`{"algorithm":"hybrid","encryption":"AES-256-GCM"}`)
+	metadata := section(b, Metadata{Custom: map[string][]byte{"algorithm": []byte("hybrid")}})
 	data := make([]byte, 1024)
 	format := New(AlgorithmHybrid, metadata, data)
 
@@ -293,7 +316,7 @@ func BenchmarkSerialize(b *testing.B) {
 }
 
 func BenchmarkParse(b *testing.B) {
-	metadata := []byte(`{"algorithm":"hybrid","encryption":"AES-256-GCM"}`)
+	metadata := section(b, Metadata{Custom: map[string][]byte{"algorithm": []byte("hybrid")}})
 	data := make([]byte, 1024)
 	format := New(AlgorithmHybrid, metadata, data)
 	serialized, _ := format.Serialize()
@@ -305,11 +328,37 @@ func BenchmarkParse(b *testing.B) {
 }
 
 func BenchmarkVerifyChecksum(b *testing.B) {
-	format := New(AlgorithmHybrid, []byte("metadata"), make([]byte, 1024))
+	format := New(AlgorithmHybrid, section(b, Metadata{}), make([]byte, 1024))
 	format.Serialize()
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		format.VerifyChecksum()
+	}
+}
+
+// The section MarshalMetadata writes is the Rust crate's canonical JSON:
+// sorted keys, base64 byte values, empty maps as {}, never null
+func TestMetadataIsTheCanonicalSection(t *testing.T) {
+	got := string(section(t, Metadata{Custom: map[string][]byte{"b": {1}, "a": {2}}}))
+	want := `{"custom":{"a":"Ag==","b":"AQ=="},"encryption_params":{"iv":"AQEBAQEBAQEBAQEB","params":{},"tag":"AgICAgICAgICAgICAgICAg=="}}`
+	if got != want {
+		t.Fatalf("section\n got %s\nwant %s", got, want)
+	}
+	parsed, err := ParseMetadata([]byte(got))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(parsed.Custom["a"], []byte{2}) || len(parsed.EncParams.Tag) != 16 {
+		t.Errorf("read back %+v", parsed)
+	}
+	for _, bad := range []string{``, `[]`, `{}`, `{"encryption_params":{"iv":"AQ=="}}`, `{"encryption_params":{"iv":"","tag":""}}`, `{"encryption_params":{"iv":"!","tag":""}}`} {
+		if _, err := ParseMetadata([]byte(bad)); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+	// An envelope whose metadata is not a section is neither written nor read
+	if _, err := New(AlgorithmHybrid, []byte("raw bytes"), []byte{1}).Serialize(); err == nil {
+		t.Error("raw metadata serialized")
 	}
 }

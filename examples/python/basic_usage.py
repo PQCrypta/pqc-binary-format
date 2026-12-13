@@ -5,8 +5,10 @@ Demonstrates encryption format creation, serialization, and deserialization
 """
 
 from pqc_binary_format import (
+    AUTH_TAG_SIZE,
     Algorithm,
     EncParameters,
+    FormatFlags,
     PqcMetadata,
     PqcBinaryFormat,
 )
@@ -86,6 +88,45 @@ def main():
     else:
         print("  ✗ Roundtrip failed - data mismatch!")
         return 1
+    print()
+
+    # Step 9: The metadata a reader decrypts with, read back
+    print("Step 9: Reading the metadata back...")
+    read_back = deserialized.metadata
+    if read_back.enc_params.iv != iv or read_back.enc_params.tag != tag:
+        print("  ✗ The IV or tag did not read back")
+        return 1
+    print(f"  ✓ IV {len(read_back.enc_params.iv)} bytes, tag {len(read_back.enc_params.tag)} bytes")
+    print()
+
+    # Step 10: The same content as an authenticated envelope (flag bit 2)
+    print("Step 10: Authenticated envelope (KMAC256 tag under a shared key)...")
+    key = bytes(range(32))
+    read_back.add_custom("key-id", b"example")
+    keyed = PqcBinaryFormat.with_flags(
+        algorithm, FormatFlags().with_additional_auth(), read_back, encrypted_data
+    )
+    sealed = keyed.to_bytes_authenticated(key)
+    opened = PqcBinaryFormat.from_bytes_authenticated(sealed, key)
+    if opened.data != encrypted_data or opened.metadata.get_custom("key-id") != b"example":
+        print("  ✗ The authenticated envelope did not read back")
+        return 1
+    if sealed[:8] != PqcBinaryFormat.associated_data(algorithm, keyed.flags):
+        print("  ✗ The associated data is not the header")
+        return 1
+    for reader in (
+        lambda: PqcBinaryFormat.from_bytes(sealed),
+        lambda: PqcBinaryFormat.from_bytes_authenticated(sealed, bytes(32)),
+    ):
+        try:
+            reader()
+        except ValueError:
+            continue
+        except RuntimeError:
+            continue
+        print("  ✗ Read without its key")
+        return 1
+    print(f"  ✓ Sealed ({len(sealed)} bytes, tag {AUTH_TAG_SIZE}), opened with its key, refused without it")
     print()
 
     print("=" * 60)

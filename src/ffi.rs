@@ -11,7 +11,14 @@ use std::os::raw::{c_char, c_int, c_uchar};
 use std::ptr;
 use std::slice;
 
-use crate::{Algorithm, EncParameters, KemParameters, PqcBinaryFormat, PqcMetadata};
+use crate::{Algorithm, EncParameters, FormatFlags, KemParameters, PqcBinaryFormat, PqcMetadata};
+
+/// The empty buffer an error returns
+const NULL_BUFFER: ByteBuffer = ByteBuffer {
+    data: ptr::null_mut(),
+    len: 0,
+    capacity: 0,
+};
 
 /// Opaque handle to PqcBinaryFormat
 #[repr(C)]
@@ -252,6 +259,171 @@ pub unsafe extern "C" fn pqc_format_from_bytes(
             Ok(format) => Box::into_raw(Box::new(format)) as *mut PqcFormatHandle,
             Err(_) => ptr::null_mut(),
         }
+    }
+}
+
+/// Create a PQC Binary Format from its parts: the algorithm, the flags byte
+/// and the metadata as the JSON section the envelope carries (every field:
+/// encryption, KEM, signature and compression parameters, custom fields;
+/// byte values base64-encoded), as `pqc_format_get_metadata_json` returns it
+///
+/// # Returns
+/// Handle to PqcBinaryFormat, or NULL for an unknown algorithm, metadata that
+/// does not parse, or a reserved flag bit
+///
+/// # Safety
+/// Pointers must be valid for their lengths. The handle must be freed with
+/// `pqc_format_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pqc_format_new_from_parts(
+    algorithm_id: u16,
+    flags: u8,
+    metadata_json: *const c_uchar,
+    metadata_json_len: usize,
+    data: *const c_uchar,
+    data_len: usize,
+) -> *mut PqcFormatHandle {
+    unsafe {
+        if metadata_json.is_null() || data.is_null() {
+            return ptr::null_mut();
+        }
+        let Some(algorithm) = Algorithm::from_id(algorithm_id) else {
+            return ptr::null_mut();
+        };
+        let Ok(metadata) =
+            PqcMetadata::from_json_bytes(slice::from_raw_parts(metadata_json, metadata_json_len))
+        else {
+            return ptr::null_mut();
+        };
+        let format = PqcBinaryFormat::with_flags(
+            algorithm,
+            FormatFlags::from_u8(flags),
+            metadata,
+            slice::from_raw_parts(data, data_len).to_vec(),
+        );
+        if format.validate().is_err() {
+            return ptr::null_mut();
+        }
+        Box::into_raw(Box::new(format)) as *mut PqcFormatHandle
+    }
+}
+
+/// Serialize an authenticated envelope (flag bit 2): the layout
+/// `pqc_format_to_bytes` writes, then a KMAC256 tag under `key`
+///
+/// # Returns
+/// ByteBuffer with the envelope, or an empty one if the flag is clear, the
+/// key is shorter than 32 bytes or the format does not validate
+///
+/// # Safety
+/// Handle and key must be valid. The buffer must be freed with `pqc_free_buffer`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pqc_format_to_bytes_authenticated(
+    handle: *const PqcFormatHandle,
+    key: *const c_uchar,
+    key_len: usize,
+) -> ByteBuffer {
+    unsafe {
+        if handle.is_null() || key.is_null() {
+            return NULL_BUFFER;
+        }
+        let format = &*(handle as *const PqcBinaryFormat);
+        match format.to_bytes_authenticated(slice::from_raw_parts(key, key_len)) {
+            Ok(bytes) => ByteBuffer::from_vec(bytes),
+            Err(_) => NULL_BUFFER,
+        }
+    }
+}
+
+/// Deserialize an authenticated envelope, its checksum and its KMAC256 tag
+/// under `key` checked before its metadata is read. A reader that requires
+/// authentication calls this, never `pqc_format_from_bytes`
+///
+/// # Returns
+/// Handle to PqcBinaryFormat, or NULL if the envelope does not authenticate
+/// under the key, is not authenticated, or does not parse
+///
+/// # Safety
+/// Pointers must be valid for their lengths. The handle must be freed with
+/// `pqc_format_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pqc_format_from_bytes_authenticated(
+    data: *const c_uchar,
+    len: usize,
+    key: *const c_uchar,
+    key_len: usize,
+) -> *mut PqcFormatHandle {
+    unsafe {
+        if data.is_null() || key.is_null() {
+            return ptr::null_mut();
+        }
+        match PqcBinaryFormat::from_bytes_authenticated(
+            slice::from_raw_parts(data, len),
+            slice::from_raw_parts(key, key_len),
+        ) {
+            Ok(format) => Box::into_raw(Box::new(format)) as *mut PqcFormatHandle,
+            Err(_) => ptr::null_mut(),
+        }
+    }
+}
+
+/// Write the associated data a writer gives its AEAD for an algorithm and a
+/// flags byte (the envelope's first eight bytes) into `out`
+///
+/// # Returns
+/// 0, or -1 for an unknown algorithm or a NULL `out`
+///
+/// # Safety
+/// `out` must be valid for 8 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pqc_associated_data(
+    algorithm_id: u16,
+    flags: u8,
+    out: *mut c_uchar,
+) -> c_int {
+    unsafe {
+        let Some(algorithm) = Algorithm::from_id(algorithm_id) else {
+            return -1;
+        };
+        if out.is_null() {
+            return -1;
+        }
+        let aad = PqcBinaryFormat::associated_data(algorithm, FormatFlags::from_u8(flags));
+        ptr::copy_nonoverlapping(aad.as_ptr(), out, aad.len());
+        0
+    }
+}
+
+/// Get the flags byte
+///
+/// # Safety
+/// Handle must be valid
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pqc_format_get_flags(handle: *const PqcFormatHandle) -> u8 {
+    unsafe {
+        if handle.is_null() {
+            return 0;
+        }
+        (*(handle as *const PqcBinaryFormat)).flags
+    }
+}
+
+/// Get the metadata as the JSON section the envelope carries: the
+/// encryption, KEM, signature and compression parameters and the custom
+/// fields, byte values base64-encoded
+///
+/// # Safety
+/// Handle must be valid. The buffer must be freed with `pqc_free_buffer`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pqc_format_get_metadata_json(
+    handle: *const PqcFormatHandle,
+) -> ByteBuffer {
+    unsafe {
+        if handle.is_null() {
+            return NULL_BUFFER;
+        }
+        let format = &*(handle as *const PqcBinaryFormat);
+        ByteBuffer::from_vec(format.metadata().to_json_bytes())
     }
 }
 

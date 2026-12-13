@@ -134,6 +134,52 @@ int main(void) {
         return 1;
     }
 
+    // Step 9: The same content as an authenticated envelope, and the
+    // metadata read back: the IV and tag a reader decrypts with
+    printf("Step 9: Authenticated envelope (flag bit 2, KMAC256 tag)...\n");
+    {
+        unsigned char key[AUTH_KEY_MIN_SIZE];
+        for (size_t i = 0; i < sizeof(key); i++) {
+            key[i] = (unsigned char)i;
+        }
+        ByteBuffer metadata = pqc_format_get_metadata_json(deserialized);
+        PqcFormatHandle* keyed = pqc_format_new_from_parts(
+            alg_id, 0x04, metadata.data, metadata.len, encrypted_data, sizeof(encrypted_data));
+        ByteBuffer sealed = keyed ? pqc_format_to_bytes_authenticated(keyed, key, sizeof(key))
+                                  : (ByteBuffer){0};
+        PqcFormatHandle* opened = sealed.data
+            ? pqc_format_from_bytes_authenticated(sealed.data, sealed.len, key, sizeof(key))
+            : NULL;
+        key[0] ^= 1;
+        PqcFormatHandle* forged = sealed.data
+            ? pqc_format_from_bytes_authenticated(sealed.data, sealed.len, key, sizeof(key))
+            : NULL;
+        unsigned char aad[8];
+        int ok = metadata.data != NULL && keyed != NULL && sealed.data != NULL && opened != NULL &&
+                 forged == NULL && sealed.len == serialized.len + AUTH_TAG_SIZE &&
+                 pqc_format_get_flags(opened) == 0x04 &&
+                 pqc_format_from_bytes(sealed.data, sealed.len) == NULL &&
+                 pqc_associated_data(alg_id, 0x04, aad) == 0 && memcmp(aad, sealed.data, 8) == 0;
+        if (ok) {
+            printf("  ✓ Sealed (%zu bytes), opened with its key, refused with another\n\n",
+                   sealed.len);
+        } else {
+            fprintf(stderr, "  ✗ Authenticated envelope failed\n\n");
+        }
+        pqc_format_free(forged);
+        pqc_format_free(opened);
+        pqc_free_buffer(sealed);
+        pqc_format_free(keyed);
+        pqc_free_buffer(metadata);
+        if (!ok) {
+            pqc_free_buffer(deser_data);
+            pqc_free_buffer(serialized);
+            pqc_format_free(deserialized);
+            pqc_format_free(format);
+            return 1;
+        }
+    }
+
     print_separator("✅ All steps completed successfully!");
     printf("Summary:\n");
     printf("  • Algorithm: Hybrid (0x%04X)\n", alg_id);

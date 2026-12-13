@@ -7,6 +7,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.0.0] - 2026-12-13
+
+### Added
+- Authenticated envelopes. Flag bit 2 (`with_additional_auth`), until now a
+  bit with no effect, makes the envelope carry a 32-byte tag after its
+  checksum: KMAC256 (NIST SP 800-185) under a shared key of at least 32 bytes
+  over every byte before it. `to_bytes_authenticated(key)` writes one and
+  `from_bytes_authenticated(data, key)` reads one, checking the checksum and
+  the tag before the metadata is parsed. In every binding: Python, WebAssembly,
+  C (`pqc_format_to_bytes_authenticated`, `pqc_format_from_bytes_authenticated`)
+  and Go (`SerializeAuthenticated`, `ParseAuthenticated`, its own KMAC256 on
+  the standard library's cSHAKE256). A known-answer envelope, its tag checked
+  against an independent KMAC256, holds Rust and Go to the same bytes.
+- `associated_data(algorithm, flags)` and `header_associated_data()`: the
+  envelope's first eight bytes, for the payload's AEAD, so a swapped algorithm
+  identifier or changed flags fails its tag check.
+- The Python and JavaScript bindings read a parsed envelope's metadata back
+  (`metadata`: the IV, tag, KEM, signature and compression parameters and
+  custom fields a reader needs), and keep every named parameter. Python's
+  `add_custom` stored nothing; it stores the field.
+- C: `pqc_format_new_from_parts` (algorithm, flags, metadata as its JSON
+  section), `pqc_format_get_flags`, `pqc_format_get_metadata_json`.
+- Go: `Metadata`, `MarshalMetadata`, `ParseMetadata`, `NewWithMetadata`,
+  `ParsedMetadata`: the metadata section as the Rust crate writes and reads it.
+
+### Changed
+- An envelope that sets flag bit 2 is refused by `to_bytes` and `from_bytes`
+  (`AuthenticationKeyRequired`), and a plain one by the keyed functions
+  (`NotAuthenticated`): an envelope stripped of its tag does not pass a reader
+  that requires authentication.
+- Flag bits 4 to 7 are reserved: an envelope that sets one is refused.
+- `from_bytes` verifies the checksum before it parses the metadata.
+- Checksums and tags are compared with `subtle`; sha2 0.11.
+- Go: the module path is `…/bindings/go/v4` and needs Go 1.24 (`crypto/sha3`).
+  `Parse` and `Serialize` refuse an unknown algorithm identifier and a
+  metadata section the other bindings cannot read, as the Rust crate does;
+  the example wrote the IV and tag as raw bytes, which no other binding read.
+- The README, crate docs and Cargo.toml cited
+  `draft-riddel-pqc-binary-format-00`, which was never published; they cite
+  the specification, PQC-001 (pqcrypta.com/pqcbv1). The checksum is described
+  as what it is: corruption detection, not tamper detection.
+
+### Fixed
+- Go: a data length near 2^64 converted to a negative `int` and made `Parse`
+  panic on the slice; every length is checked against the bytes there first.
+- Go: `VerifyChecksum` compared with `bytes.Equal`; it compares in constant
+  time.
+
 ## [3.0.2] - 2026-11-18
 
 ### Fixed

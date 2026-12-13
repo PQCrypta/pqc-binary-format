@@ -6,6 +6,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 
 /// Fixed header size in bytes: magic(4) + version(1) + algorithm_id(2) +
 /// flags(1) + metadata_len(4) + data_len(8) is split across the metadata
@@ -15,15 +16,28 @@ const HEADER_SIZE: usize = 12;
 /// SHA-256 checksum size in bytes.
 const CHECKSUM_SIZE: usize = 32;
 
-/// Branch-free, fixed-length equality for two 32-byte checksums.
-///
-/// Avoids leaking checksum-correctness information through timing.
+/// Size in bytes of the tag an authenticated envelope (flag bit 2) carries
+/// after its checksum: KMAC256 with a 256-bit output.
+pub const AUTH_TAG_SIZE: usize = 32;
+
+/// The shortest key an authenticated envelope is written or read with: 32
+/// bytes, KMAC256's 256-bit security strength.
+pub const AUTH_KEY_MIN_SIZE: usize = 32;
+
+/// KMAC256's customization string S for the tag (NIST SP 800-185 §4.2): a
+/// key that is also used elsewhere gives this format other tags than it gives
+/// that use.
+const AUTH_CUSTOMIZATION: &[u8] = b"PQC binary format v1 authentication tag";
+
+/// The flag bits version 1 defines: compression, streaming, authenticated,
+/// experimental. The other four are reserved and must be zero.
+const DEFINED_FLAGS: u8 = 0x0F;
+
+/// Equality of two 32-byte values in constant time (`subtle`): neither a
+/// checksum nor a tag comparison tells through its timing how many bytes
+/// matched.
 fn constant_time_eq(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    let mut diff = 0u8;
-    for i in 0..32 {
-        diff |= a[i] ^ b[i];
-    }
-    diff == 0
+    bool::from(a[..].ct_eq(&b[..]))
 }
 
 /// PQC Binary Format v1.0 specification
@@ -104,7 +118,10 @@ impl FormatFlags {
         self
     }
 
-    /// Enable additional authentication flag (bit 2)
+    /// Enable additional authentication (bit 2): the envelope carries a
+    /// KMAC256 tag under a shared key after its checksum, and is written with
+    /// [`PqcBinaryFormat::to_bytes_authenticated`] and read with
+    /// [`PqcBinaryFormat::from_bytes_authenticated`]
     #[must_use]
     pub const fn with_additional_auth(mut self) -> Self {
         self.0 |= 0x04;
@@ -130,7 +147,8 @@ impl FormatFlags {
         (self.0 & 0x02) != 0
     }
 
-    /// Check if additional authentication is enabled
+    /// Check if additional authentication is enabled: the envelope is written
+    /// and read with a key
     #[must_use]
     pub const fn has_additional_auth(self) -> bool {
         (self.0 & 0x04) != 0
@@ -283,16 +301,110 @@ impl PqcBinaryFormat {
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
         // Validate format before serialization
         self.validate()?;
+        if self.flags().has_additional_auth() {
+            return Err(CryptoError::AuthenticationKeyRequired);
+        }
+        Ok(self.serialize_with_checksum())
+    }
 
-        // Build the packed little-endian layout defined by the PQC Binary
-        // Format specification (draft-riddel-pqc-binary-format-00, Section 3):
-        //   magic[4] | version[1] | algorithm_id[2 LE] | flags[1]
-        //   | metadata_len[4 LE] | metadata(JSON) | data_len[8 LE] | data
-        //   | checksum[32]
+    /// Serialize an authenticated envelope (flag bit 2): the layout
+    /// [`to_bytes`](Self::to_bytes) writes, then a 32-byte tag,
+    /// KMAC256(`key`, every byte before the tag, 256 bits, "PQC binary format
+    /// v1 authentication tag") (NIST SP 800-185).
+    ///
+    /// Unlike the checksum, which anyone can recompute after changing a byte,
+    /// the tag can be made only with the key: a reader holding the key knows
+    /// the header, the metadata and the payload are as the writer wrote them.
+    ///
+    /// # Errors
+    ///
+    /// [`CryptoError::NotAuthenticated`] if the flags do not set
+    /// [`FormatFlags::with_additional_auth`], [`CryptoError::InvalidInput`] for
+    /// a key shorter than [`AUTH_KEY_MIN_SIZE`], or what
+    /// [`validate`](Self::validate) returns.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use pqc_binary_format::{Algorithm, EncParameters, FormatFlags, PqcBinaryFormat, PqcMetadata};
+    ///
+    /// let metadata = PqcMetadata {
+    ///     enc_params: EncParameters { iv: vec![1; 12], tag: vec![2; 16], params: Default::default() },
+    ///     ..Default::default()
+    /// };
+    /// let flags = FormatFlags::new().with_additional_auth();
+    /// let format = PqcBinaryFormat::with_flags(Algorithm::MlKem1024, flags, metadata, vec![3; 64]);
+    ///
+    /// let key = [7u8; 32];
+    /// let bytes = format.to_bytes_authenticated(&key).unwrap();
+    /// assert_eq!(PqcBinaryFormat::from_bytes_authenticated(&bytes, &key).unwrap(), format);
+    /// // Without the key, or with another, it does not read
+    /// assert!(PqcBinaryFormat::from_bytes(&bytes).is_err());
+    /// assert!(PqcBinaryFormat::from_bytes_authenticated(&bytes, &[8u8; 32]).is_err());
+    /// ```
+    pub fn to_bytes_authenticated(&self, key: &[u8]) -> Result<Vec<u8>> {
+        self.validate()?;
+        if !self.flags().has_additional_auth() {
+            return Err(CryptoError::NotAuthenticated);
+        }
+        check_auth_key(key)?;
+        let mut buf = self.serialize_with_checksum();
+        let mut tag = [0u8; AUTH_TAG_SIZE];
+        crate::auth::kmac256(key, &[&buf], &mut tag, AUTH_CUSTOMIZATION);
+        buf.extend_from_slice(&tag);
+        Ok(buf)
+    }
+
+    /// The packed little-endian layout of the specification (PQC-001,
+    /// section 3): magic[4] | version[1] | algorithm_id[2 LE] | flags[1]
+    /// | metadata_len[4 LE] | metadata(JSON) | data_len[8 LE] | data
+    /// | checksum[32]
+    fn serialize_with_checksum(&self) -> Vec<u8> {
         let mut buf = self.serialize_prefix();
         let checksum: [u8; 32] = Sha256::digest(&buf).into();
         buf.extend_from_slice(&checksum);
-        Ok(buf)
+        buf
+    }
+
+    /// The associated data a writer gives its AEAD (AES-256-GCM,
+    /// ChaCha20-Poly1305) when it encrypts the payload: the envelope's first
+    /// eight bytes, magic ‖ version ‖ algorithm_id (LE) ‖ flags, which are
+    /// known before the ciphertext is.
+    ///
+    /// Bound so, the payload decrypts only under the header it was written
+    /// with: an envelope whose algorithm identifier was swapped for another,
+    /// or whose flags were changed (the authentication flag cleared and its
+    /// tag dropped, say), fails the AEAD's own tag check, though its checksum
+    /// was recomputed.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use pqc_binary_format::{Algorithm, FormatFlags, PqcBinaryFormat};
+    ///
+    /// let aad = PqcBinaryFormat::associated_data(Algorithm::MlKem1024, FormatFlags::new());
+    /// assert_eq!(aad, [0x50, 0x51, 0x43, 0x01, 0x01, 0x02, 0x02, 0x00]);
+    /// ```
+    #[must_use]
+    pub fn associated_data(algorithm: Algorithm, flags: FormatFlags) -> [u8; 8] {
+        let id = algorithm.as_id().to_le_bytes();
+        [
+            PQC_MAGIC[0],
+            PQC_MAGIC[1],
+            PQC_MAGIC[2],
+            PQC_MAGIC[3],
+            PQC_BINARY_VERSION,
+            id[0],
+            id[1],
+            flags.as_u8(),
+        ]
+    }
+
+    /// This envelope's associated data ([`associated_data`](Self::associated_data)):
+    /// what a reader gives its AEAD when it decrypts the payload.
+    #[must_use]
+    pub fn header_associated_data(&self) -> [u8; 8] {
+        Self::associated_data(self.algorithm, self.flags())
     }
 
     /// Serialize every field preceding the checksum, in spec order. The SHA-256
@@ -345,12 +457,42 @@ impl PqcBinaryFormat {
     /// let recovered = PqcBinaryFormat::from_bytes(&bytes).unwrap();
     /// ```
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
+        Self::parse(data, None)
+    }
+
+    /// Deserialize an authenticated envelope (flag bit 2), checking its
+    /// checksum and then its KMAC256 tag under `key` before its metadata is
+    /// parsed: nothing of an envelope that does not authenticate is read.
+    ///
+    /// A reader that requires authentication calls this, never
+    /// [`from_bytes`](Self::from_bytes): an envelope whose flag was cleared,
+    /// its tag dropped and its checksum recomputed is refused here
+    /// ([`CryptoError::NotAuthenticated`]), though `from_bytes` would read it.
+    ///
+    /// # Errors
+    ///
+    /// [`CryptoError::AuthenticationFailed`] if the tag is not this key's for
+    /// these bytes, [`CryptoError::NotAuthenticated`] if the envelope does not
+    /// set the flag, [`CryptoError::InvalidInput`] for a key shorter than
+    /// [`AUTH_KEY_MIN_SIZE`], and what [`from_bytes`](Self::from_bytes)
+    /// returns.
+    pub fn from_bytes_authenticated(data: &[u8], key: &[u8]) -> Result<Self> {
+        check_auth_key(key)?;
+        Self::parse(data, Some(key))
+    }
+
+    /// Both readers: the fixed fields and lengths, the checksum, the tag where
+    /// `key` is given, and only then the metadata and the payload.
+    fn parse(data: &[u8], key: Option<&[u8]>) -> Result<Self> {
+        // What follows the payload: the checksum, and the tag if authenticated
+        let trailer = CHECKSUM_SIZE + if key.is_some() { AUTH_TAG_SIZE } else { 0 };
         // Smallest valid envelope: 12-byte pre-metadata header + 0-byte metadata
-        // + 8-byte data length + 0-byte data + 32-byte checksum = 52 bytes.
-        const MIN_SIZE: usize = HEADER_SIZE + 8 + CHECKSUM_SIZE;
-        if data.len() < MIN_SIZE {
+        // + 8-byte data length + 0-byte data + the trailer (52 bytes, or 84
+        // authenticated).
+        let min_size = HEADER_SIZE + 8 + trailer;
+        if data.len() < min_size {
             return Err(CryptoError::BinaryFormatError(format!(
-                "Buffer too small: {} bytes, minimum {MIN_SIZE}",
+                "Buffer too small: {} bytes, minimum {min_size}",
                 data.len(),
             )));
         }
@@ -373,23 +515,29 @@ impl PqcBinaryFormat {
             CryptoError::UnknownAlgorithm(format!("Invalid algorithm ID: {algorithm_id:#x}"))
         })?;
         let flags = data[7];
+        check_flags(flags)?;
+        match (FormatFlags(flags).has_additional_auth(), key.is_some()) {
+            (true, false) => return Err(CryptoError::AuthenticationKeyRequired),
+            (false, true) => return Err(CryptoError::NotAuthenticated),
+            _ => {}
+        }
 
-        // Metadata length (little-endian) + metadata section
+        // Metadata length (little-endian); the section is parsed once the
+        // bytes are verified
         let metadata_len = u32::from_le_bytes([data[8], data[9], data[10], data[11]]) as usize;
         let meta_start = HEADER_SIZE;
         let meta_end = meta_start
             .checked_add(metadata_len)
             .ok_or_else(|| CryptoError::BinaryFormatError("Metadata length overflow".into()))?;
-        if meta_end + CHECKSUM_SIZE > data.len() {
+        if meta_end.saturating_add(trailer) > data.len() {
             return Err(CryptoError::BinaryFormatError(
                 "Metadata length exceeds buffer".into(),
             ));
         }
-        let metadata = PqcMetadata::from_json_bytes(&data[meta_start..meta_end])?;
 
         // Data length (little-endian) + data section
         let len_end = meta_end + 8;
-        if len_end + CHECKSUM_SIZE > data.len() {
+        if len_end.saturating_add(trailer) > data.len() {
             return Err(CryptoError::BinaryFormatError(
                 "Truncated before data length".into(),
             ));
@@ -402,7 +550,7 @@ impl PqcBinaryFormat {
             .checked_add(data_len)
             .ok_or_else(|| CryptoError::BinaryFormatError("Data length overflow".into()))?;
         let expected = data_end
-            .checked_add(CHECKSUM_SIZE)
+            .checked_add(trailer)
             .ok_or_else(|| CryptoError::BinaryFormatError("Data length overflow".into()))?;
         if expected != data.len() {
             return Err(CryptoError::BinaryFormatError(format!(
@@ -410,16 +558,30 @@ impl PqcBinaryFormat {
                 data.len()
             )));
         }
-        let payload = data[len_end..data_end].to_vec();
 
         // Verify checksum over everything preceding it (constant-time compare).
-        // The exact-length check above guarantees 32 trailing bytes.
+        // The exact-length check above guarantees the trailer's bytes.
+        let checksum_end = data_end + CHECKSUM_SIZE;
         let mut stored = [0u8; 32];
-        stored.copy_from_slice(&data[data_end..]);
+        stored.copy_from_slice(&data[data_end..checksum_end]);
         let calculated: [u8; 32] = Sha256::digest(&data[..data_end]).into();
         if !constant_time_eq(&stored, &calculated) {
             return Err(CryptoError::ChecksumMismatch);
         }
+
+        // The tag over everything preceding it, checksum included
+        if let Some(key) = key {
+            let mut tag = [0u8; AUTH_TAG_SIZE];
+            crate::auth::kmac256(key, &[&data[..checksum_end]], &mut tag, AUTH_CUSTOMIZATION);
+            let mut carried = [0u8; AUTH_TAG_SIZE];
+            carried.copy_from_slice(&data[checksum_end..]);
+            if !constant_time_eq(&carried, &tag) {
+                return Err(CryptoError::AuthenticationFailed);
+            }
+        }
+
+        let metadata = PqcMetadata::from_json_bytes(&data[meta_start..meta_end])?;
+        let payload = data[len_end..data_end].to_vec();
 
         let format = Self {
             magic,
@@ -453,6 +615,8 @@ impl PqcBinaryFormat {
         if self.version != PQC_BINARY_VERSION {
             return Err(CryptoError::UnsupportedVersion(self.version));
         }
+
+        check_flags(self.flags)?;
 
         // Validate algorithm
         if Algorithm::from_id(self.algorithm.as_id()).is_none() {
@@ -508,10 +672,42 @@ impl PqcBinaryFormat {
         &self.metadata
     }
 
-    /// Get total size of the binary format when serialized
+    /// Get total size of the binary format when serialized: with the tag for
+    /// an authenticated envelope, 0 for one that does not validate
     #[must_use]
     pub fn total_size(&self) -> usize {
-        self.to_bytes().map_or(0, |bytes| bytes.len())
+        if self.validate().is_err() {
+            return 0;
+        }
+        let tag = if self.flags().has_additional_auth() {
+            AUTH_TAG_SIZE
+        } else {
+            0
+        };
+        self.serialize_prefix().len() + CHECKSUM_SIZE + tag
+    }
+}
+
+/// A flags byte version 1 accepts: no reserved bit set.
+fn check_flags(flags: u8) -> Result<()> {
+    if flags & !DEFINED_FLAGS == 0 {
+        Ok(())
+    } else {
+        Err(CryptoError::BinaryFormatError(format!(
+            "Reserved flag bits set: {flags:#04x}"
+        )))
+    }
+}
+
+/// A key an authenticated envelope accepts: at least [`AUTH_KEY_MIN_SIZE`] bytes.
+fn check_auth_key(key: &[u8]) -> Result<()> {
+    if key.len() >= AUTH_KEY_MIN_SIZE {
+        Ok(())
+    } else {
+        Err(CryptoError::InvalidInput(format!(
+            "An authentication key is at least {AUTH_KEY_MIN_SIZE} bytes, not {}",
+            key.len()
+        )))
     }
 }
 
@@ -588,7 +784,7 @@ mod tests {
         let flags = FormatFlags::new()
             .with_compression()
             .with_streaming()
-            .with_additional_auth();
+            .with_experimental();
 
         let format =
             PqcBinaryFormat::with_flags(Algorithm::QuadLayer, flags, metadata, vec![1, 2, 3]);
@@ -598,7 +794,7 @@ mod tests {
 
         assert!(recovered.flags().has_compression());
         assert!(recovered.flags().has_streaming());
-        assert!(recovered.flags().has_additional_auth());
-        assert!(!recovered.flags().has_experimental());
+        assert!(!recovered.flags().has_additional_auth());
+        assert!(recovered.flags().has_experimental());
     }
 }

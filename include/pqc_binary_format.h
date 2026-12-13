@@ -21,6 +21,18 @@
 #define PQC_BINARY_VERSION 1
 
 /**
+ * Size in bytes of the tag an authenticated envelope (flag bit 2) carries
+ * after its checksum: KMAC256 with a 256-bit output.
+ */
+#define AUTH_TAG_SIZE 32
+
+/**
+ * The shortest key an authenticated envelope is written or read with: 32
+ * bytes, KMAC256's 256-bit security strength.
+ */
+#define AUTH_KEY_MIN_SIZE 32
+
+/**
  * C-compatible byte buffer
  */
 typedef struct ByteBuffer {
@@ -367,6 +379,80 @@ struct ByteBuffer pqc_format_to_bytes(const struct PqcFormatHandle *handle);
  * Data pointer must be valid. Returned handle must be freed with `pqc_format_free`.
  */
 struct PqcFormatHandle *pqc_format_from_bytes(const unsigned char *data, uintptr_t len);
+
+/**
+ * Create a PQC Binary Format from its parts: the algorithm, the flags byte
+ * and the metadata as the JSON section the envelope carries (every field:
+ * encryption, KEM, signature and compression parameters, custom fields;
+ * byte values base64-encoded), as `pqc_format_get_metadata_json` returns it
+ *
+ * # Returns
+ * Handle to PqcBinaryFormat, or NULL for an unknown algorithm, metadata that
+ * does not parse, or a reserved flag bit
+ *
+ * # Safety
+ * Pointers must be valid for their lengths. The handle must be freed with
+ * `pqc_format_free`.
+ */
+struct PqcFormatHandle *pqc_format_new_from_parts(uint16_t algorithm_id, uint8_t flags, const unsigned char *metadata_json, uintptr_t metadata_json_len, const unsigned char *data, uintptr_t data_len);
+
+/**
+ * Serialize an authenticated envelope (flag bit 2): the layout
+ * `pqc_format_to_bytes` writes, then a KMAC256 tag under `key`
+ *
+ * # Returns
+ * ByteBuffer with the envelope, or an empty one if the flag is clear, the
+ * key is shorter than 32 bytes or the format does not validate
+ *
+ * # Safety
+ * Handle and key must be valid. The buffer must be freed with `pqc_free_buffer`.
+ */
+struct ByteBuffer pqc_format_to_bytes_authenticated(const struct PqcFormatHandle *handle, const unsigned char *key, uintptr_t key_len);
+
+/**
+ * Deserialize an authenticated envelope, its checksum and its KMAC256 tag
+ * under `key` checked before its metadata is read. A reader that requires
+ * authentication calls this, never `pqc_format_from_bytes`
+ *
+ * # Returns
+ * Handle to PqcBinaryFormat, or NULL if the envelope does not authenticate
+ * under the key, is not authenticated, or does not parse
+ *
+ * # Safety
+ * Pointers must be valid for their lengths. The handle must be freed with
+ * `pqc_format_free`.
+ */
+struct PqcFormatHandle *pqc_format_from_bytes_authenticated(const unsigned char *data, uintptr_t len, const unsigned char *key, uintptr_t key_len);
+
+/**
+ * Write the associated data a writer gives its AEAD for an algorithm and a
+ * flags byte (the envelope's first eight bytes) into `out`
+ *
+ * # Returns
+ * 0, or -1 for an unknown algorithm or a NULL `out`
+ *
+ * # Safety
+ * `out` must be valid for 8 bytes.
+ */
+int pqc_associated_data(uint16_t algorithm_id, uint8_t flags, unsigned char *out);
+
+/**
+ * Get the flags byte
+ *
+ * # Safety
+ * Handle must be valid
+ */
+uint8_t pqc_format_get_flags(const struct PqcFormatHandle *handle);
+
+/**
+ * Get the metadata as the JSON section the envelope carries: the
+ * encryption, KEM, signature and compression parameters and the custom
+ * fields, byte values base64-encoded
+ *
+ * # Safety
+ * Handle must be valid. The buffer must be freed with `pqc_free_buffer`.
+ */
+struct ByteBuffer pqc_format_get_metadata_json(const struct PqcFormatHandle *handle);
 
 /**
  * Get algorithm ID from format

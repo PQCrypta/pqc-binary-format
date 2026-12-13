@@ -18,10 +18,12 @@ PQC Binary Format provides a universal, algorithm-agnostic format that:
 
 - ✅ Works across **51 cryptographic algorithms**
 - ✅ **Self-describing metadata** enables seamless decryption
-- ✅ **Integrity verification** with SHA-256 checksums
+- ✅ **Corruption detection** with a SHA-256 checksum, and **authentication**
+  with a KMAC256 tag under a shared key (flag bit 2) and the header bound into
+  the payload AEAD as associated data
 - ✅ **Cross-platform compatible** (Rust, Python, JavaScript, Go, etc.)
 - ✅ **Future-proof** design allows algorithm migration
-- ✅ **Minimal dependencies**: serde, serde_json, sha2, base64
+- ✅ **Minimal dependencies**: serde, serde_json, sha2, cshake, subtle, zeroize, base64
 
 ## 🚀 Quick Start
 
@@ -31,7 +33,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-pqc-binary-format = "3"
+pqc-binary-format = "4"
 ```
 
 ### Basic Usage (Rust)
@@ -139,12 +141,17 @@ package main
 import (
     "fmt"
     "log"
-    pqc "github.com/PQCrypta/pqc-binary-format/bindings/go/v3"
+    pqc "github.com/PQCrypta/pqc-binary-format/bindings/go/v4"
 )
 
 func main() {
-    // Metadata is an opaque, length-prefixed section (UTF-8 JSON by convention).
-    metadata := []byte(`{"encryption_params":{"iv":"...","tag":"...","params":{}}}`)
+    // The metadata section every binding reads (canonical JSON, bytes in base64)
+    metadata, err := pqc.MarshalMetadata(pqc.Metadata{
+        EncParams: pqc.EncParameters{IV: make([]byte, 12), Tag: make([]byte, 16)},
+    })
+    if err != nil {
+        log.Fatal(err)
+    }
     data := []byte{1, 2, 3, 4, 5}
 
     format := pqc.New(pqc.AlgorithmHybrid, metadata, data)
@@ -216,7 +223,7 @@ PQC Binary Format provides **production-ready, fully tested bindings** for multi
 | **Rust** | ✅ Native | `pqc-binary-format` | [docs.rs](https://docs.rs/pqc-binary-format) | [3 examples](examples/) |
 | **Python** | ✅ Tested | `pqc_binary_format` | [Python README](bindings/python/README.md) | [2 examples](examples/python/) |
 | **JavaScript/WASM** | ✅ Tested | `pqc-binary-format` (npm) | [JS README](bindings/javascript/README.md) | [1 example](examples/javascript/) |
-| **Go** | ✅ Tested | `github.com/PQCrypta/pqc-binary-format/bindings/go/v3` | [pkg.go.dev](https://pkg.go.dev/github.com/PQCrypta/pqc-binary-format/bindings/go/v3) | [1 example](bindings/go/examples/) |
+| **Go** | ✅ Tested | `github.com/PQCrypta/pqc-binary-format/bindings/go/v4` | [pkg.go.dev](https://pkg.go.dev/github.com/PQCrypta/pqc-binary-format/bindings/go/v4) | [1 example](bindings/go/examples/) |
 | **C** | ✅ Tested | FFI via Rust | [C/C++ README](bindings/c-cpp/README.md) | [1 example](examples/c/) |
 | **C++** | ✅ Tested | FFI via Rust | [C/C++ README](bindings/c-cpp/README.md) | [1 example](examples/cpp/) |
 
@@ -233,7 +240,7 @@ pip install pqc-binary-format
 npm install pqc-binary-format
 
 # Go
-go get github.com/PQCrypta/pqc-binary-format/bindings/go/v3
+go get github.com/PQCrypta/pqc-binary-format/bindings/go/v4
 
 # C/C++ (build from source)
 cargo build --release --no-default-features
@@ -277,13 +284,13 @@ All bindings support:
 | crates.io (Rust) | ✅ **Published** | [![crates.io](https://img.shields.io/crates/v/pqc-binary-format)](https://crates.io/crates/pqc-binary-format) |
 | PyPI (Python) | ✅ **Published** | [![PyPI](https://img.shields.io/pypi/v/pqc-binary-format)](https://pypi.org/project/pqc-binary-format/) |
 | npm (JavaScript) | ✅ **Published** | [![npm](https://img.shields.io/npm/v/pqc-binary-format)](https://www.npmjs.com/package/pqc-binary-format) |
-| Go module proxy | ✅ **Published** from 3.0.0 | [![Go](https://img.shields.io/github/v/tag/PQCrypta/pqc-binary-format?filter=bindings%2Fgo%2Fv3*&label=go)](https://pkg.go.dev/github.com/PQCrypta/pqc-binary-format/bindings/go/v3) |
+| Go module proxy | ✅ **Published** (`/v4` from 4.0.0, `/v3` for 3.x) | [![Go](https://img.shields.io/github/v/tag/PQCrypta/pqc-binary-format?filter=bindings%2Fgo%2Fv4*&label=go)](https://pkg.go.dev/github.com/PQCrypta/pqc-binary-format/bindings/go/v4) |
 
 ## 📦 Binary Format Specification
 
 All multi-byte integers are **little-endian**; the metadata section is a
-**UTF-8 JSON** object. Fields appear in this exact order (see
-`draft-riddel-pqc-binary-format-00`, Section 3):
+**UTF-8 JSON** object. Fields appear in this exact order (the specification
+is PQC-001, [pqcrypta.com/pqcbv1](https://pqcrypta.com/pqcbv1/), section 3):
 
 ```text
 +-------------------+
@@ -293,7 +300,8 @@ All multi-byte integers are **little-endian**; the metadata section is a
 +-------------------+
 | Algorithm (2 bytes)| Algorithm identifier (0x0050 - 0x0905), little-endian
 +-------------------+
-| Flags (1 byte)    | Feature flags (reserved, 0x00 in v1)
+| Flags (1 byte)    | Bit 0 compression, 1 streaming, 2 authenticated,
+|                   | 3 experimental; bits 4-7 reserved (zero)
 +-------------------+
 | Metadata Len (4)  | Length of metadata section, little-endian
 +-------------------+
@@ -305,12 +313,19 @@ All multi-byte integers are **little-endian**; the metadata section is a
 +-------------------+
 | Checksum (32)     | SHA-256 over all preceding bytes
 +-------------------+
+| Tag (32)          | Flag bit 2 only: KMAC256 over all preceding bytes
++-------------------+
 ```
 
-Fixed-header size (excluding the variable metadata/data sections) is **52 bytes**.
+Fixed-header size (excluding the variable metadata/data sections) is **52 bytes**,
+84 for an authenticated envelope.
 The checksum is `SHA-256(magic ‖ version ‖ algorithm_id ‖ flags ‖ metadata_len ‖
 metadata ‖ data_len ‖ data)`; because the JSON metadata is emitted with sorted
-keys it is deterministic across implementations.
+keys it is deterministic across implementations. The checksum is unkeyed: it
+detects accidental damage, and anyone who changes a byte can recompute it. An
+authenticated envelope's tag is `KMAC256(K, every byte before the tag, 256,
+"PQC binary format v1 authentication tag")` (NIST SP 800-185), which only the
+holder of the key `K` (at least 32 bytes) can make.
 
 ## 🔐 Supported Algorithms
 
@@ -403,7 +418,7 @@ use std::collections::HashMap;
 let flags = FormatFlags::new()
     .with_compression()       // Data was compressed before encryption
     .with_streaming()         // Streaming encryption mode
-    .with_additional_auth();  // Additional authentication layer
+    .with_experimental();     // Uses an experimental feature
 
 let metadata = PqcMetadata {
     enc_params: EncParameters {
@@ -484,25 +499,58 @@ if let Some(value) = metadata.get_custom("my_param") {
 }
 ```
 
-## 🔍 Integrity Verification
+## 🔍 Corruption Detection and Authentication
 
-Every format includes a SHA-256 checksum calculated over all fields:
+Every envelope ends with a SHA-256 checksum over all the bytes before it, and
+`from_bytes` refuses one whose checksum does not match. The checksum is not a
+key: whoever changes a byte can recompute it, so it detects accidental damage
+(a truncated download, a flipped bit), not a deliberate change.
 
 ```rust
-use pqc_binary_format::PqcBinaryFormat;
+use pqc_binary_format::{CryptoError, PqcBinaryFormat};
 
-let bytes = format.to_bytes().unwrap();
-
-// Tamper with the data
-// let mut corrupted = bytes.clone();
-// corrupted[50] ^= 0xFF;
-
-// Deserialization automatically verifies checksum
-match PqcBinaryFormat::from_bytes(&bytes) {
-    Ok(format) => println!("✓ Checksum valid"),
-    Err(e) => println!("✗ Checksum failed: {}", e),
-}
+// `format` is an envelope, as in the examples above
+let mut damaged = format.to_bytes().unwrap();
+damaged[20] ^= 0x01;
+assert_eq!(PqcBinaryFormat::from_bytes(&damaged), Err(CryptoError::ChecksumMismatch));
 ```
+
+To know that an envelope is as its writer wrote it, two things stop a
+deliberate change:
+
+- **The payload's AEAD.** Give `PqcBinaryFormat::associated_data(algorithm,
+  flags)` (the envelope's first eight bytes) to AES-256-GCM or
+  ChaCha20-Poly1305 as associated data when encrypting, and
+  `format.header_associated_data()` when decrypting: a swapped algorithm
+  identifier or a changed flags byte then fails the AEAD's own tag check.
+- **An authenticated envelope** (flag bit 2), for a writer and reader that
+  share a key: a KMAC256 tag over every byte, checked before the metadata is
+  parsed. A reader that requires authentication reads with
+  `from_bytes_authenticated`, never `from_bytes`: an envelope whose flag was
+  cleared and tag dropped is then refused.
+
+```rust
+use pqc_binary_format::{Algorithm, EncParameters, FormatFlags, PqcBinaryFormat, PqcMetadata};
+
+let metadata = PqcMetadata {
+    enc_params: EncParameters { iv: vec![1; 12], tag: vec![2; 16], params: Default::default() },
+    ..Default::default()
+};
+let flags = FormatFlags::new().with_additional_auth();
+let format = PqcBinaryFormat::with_flags(Algorithm::MlKem1024, flags, metadata, vec![3; 64]);
+
+let key = [7u8; 32]; // at least 32 bytes, shared by writer and reader
+let bytes = format.to_bytes_authenticated(&key).unwrap();
+let read = PqcBinaryFormat::from_bytes_authenticated(&bytes, &key).unwrap();
+assert_eq!(read, format);
+```
+
+The Python (`to_bytes_authenticated`, `from_bytes_authenticated`,
+`associated_data`), JavaScript (`toBytesAuthenticated`,
+`fromBytesAuthenticated`, `associatedData`), C
+(`pqc_format_to_bytes_authenticated`, `pqc_format_from_bytes_authenticated`,
+`pqc_associated_data`) and Go (`SerializeAuthenticated`, `ParseAuthenticated`,
+`AssociatedData`) bindings write and read the same bytes.
 
 ## 📚 Examples
 
